@@ -2,6 +2,7 @@
 //! Runs as a menu-bar app with a settings window; `--headless` runs without UI.
 
 mod capture;
+mod clipboard;
 mod input;
 mod login;
 mod server;

@@ -557,6 +557,10 @@ impl HostApp {
                 s.scale = pct as f32 / 100.0;
                 ui.end_row();
 
+                ui.label("Clipboard");
+                ui.checkbox(&mut s.clipboard, "Share copied text with the connected device");
+                ui.end_row();
+
                 ui.label("Mac cursor");
                 ui.checkbox(&mut s.show_cursor, "Draw the Mac cursor into the picture");
                 ui.end_row();

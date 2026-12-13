@@ -3,6 +3,7 @@
 #   yansi-<v>-windows-x64.zip      client for Windows
 #   yansi-<v>-macos-arm64.tar.gz   client for macOS (Apple Silicon)
 #   yansi-host-<v>-macos-arm64.tar.gz  host binary + install scripts
+#   yansi-<v>-android.apk          Android app (needs android/keystore.properties)
 set -euo pipefail
 ROOT=${0:a:h:h}
 V=${1:?usage: release.sh <version>}
@@ -29,7 +30,11 @@ cp scripts/install_host.sh scripts/uninstall_host.sh scripts/make_signing_identi
 cp packaging/README-host.txt $H/README.txt
 (cd $OUT && tar czf yansi-host-$V-macos-arm64.tar.gz yansi-host-$V-macos-arm64)
 
-(cd $OUT && shasum -a 256 *.zip *.tar.gz *.exe > SHA256SUMS.txt)
+[[ -f android/keystore.properties ]] || { echo "ERROR: android/keystore.properties missing (release signing)"; exit 1; }
+./scripts/build_android.sh
+cp dist/android/yansi-$V.apk $OUT/yansi-$V-android.apk
+
+(cd $OUT && shasum -a 256 *.zip *.tar.gz *.exe *.apk > SHA256SUMS.txt)
 # Guard: no pairing key may ever end up in an artifact.
 KEYFILE="$HOME/Library/Application Support/Yansi/key"
 if [[ -f "$KEYFILE" ]] && grep -rqF "$(cat "$KEYFILE")" $OUT; then echo "ERROR: pairing key found in artifacts"; exit 1; fi
@@ -40,4 +45,7 @@ if [[ -f "$DEVS" ]]; then
     if grep -rqF "$k" $OUT; then echo "ERROR: device key found in artifacts"; exit 1; fi
   done
 fi
+# Android signing password must never ship either.
+KSP=$(grep -E '^storePassword=' android/keystore.properties | cut -d= -f2-)
+if [[ -n "$KSP" ]] && grep -rqF "$KSP" $OUT; then echo "ERROR: keystore password found in artifacts"; exit 1; fi
 ls -la $OUT

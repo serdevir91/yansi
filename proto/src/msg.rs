@@ -15,6 +15,10 @@ pub enum Msg {
     RequestKeyframe,
     SetBitrate { kbps: u32 },
     Ping { client_us: u64 },
+    /// Type this text as-is (layout independent). Used by phone keyboards.
+    Text { text: String },
+    /// Clipboard text, both directions.
+    Clipboard { text: String },
     // host -> client
     Welcome { width: u16, height: u16, udp_port: u16, session: u32 },
     Pong { client_us: u64, host_us: u64 },
@@ -24,6 +28,10 @@ pub enum Msg {
 pub const BTN_LEFT: u8 = 0;
 pub const BTN_RIGHT: u8 = 1;
 pub const BTN_MIDDLE: u8 = 2;
+pub const BTN_BACK: u8 = 3;
+pub const BTN_FORWARD: u8 = 4;
+/// Longest clipboard text sent (sealed frames are capped at 1 MB).
+pub const MAX_CLIPBOARD: usize = 512 * 1024;
 
 struct W(Vec<u8>);
 impl W {
@@ -66,6 +74,14 @@ impl Msg {
             Msg::RequestKeyframe => { w.u8(7); }
             Msg::SetBitrate { kbps } => { w.u8(8).u32(*kbps); }
             Msg::Ping { client_us } => { w.u8(9).u64(*client_us); }
+            Msg::Text { text } => {
+                w.u8(10);
+                w.0.extend_from_slice(text.as_bytes());
+            }
+            Msg::Clipboard { text } => {
+                w.u8(11);
+                w.0.extend_from_slice(text.as_bytes());
+            }
             Msg::Welcome { width, height, udp_port, session } => {
                 w.u8(64).u16(*width).u16(*height).u16(*udp_port).u32(*session);
             }
@@ -90,6 +106,8 @@ impl Msg {
             7 => Msg::RequestKeyframe,
             8 => Msg::SetBitrate { kbps: r.u32()? },
             9 => Msg::Ping { client_us: r.u64()? },
+            10 => Msg::Text { text: String::from_utf8_lossy(r.0).into_owned() },
+            11 => Msg::Clipboard { text: String::from_utf8_lossy(r.0).into_owned() },
             64 => Msg::Welcome { width: r.u16()?, height: r.u16()?, udp_port: r.u16()?, session: r.u32()? },
             65 => Msg::Pong { client_us: r.u64()?, host_us: r.u64()? },
             66 => Msg::Bye { reason: String::from_utf8_lossy(r.0).into_owned() },
@@ -113,6 +131,8 @@ mod tests {
             Msg::RequestKeyframe,
             Msg::SetBitrate { kbps: 5 },
             Msg::Ping { client_us: 123 },
+            Msg::Text { text: "ğüşİ @".into() },
+            Msg::Clipboard { text: "copy".into() },
             Msg::Welcome { width: 1920, height: 1080, udp_port: 9300, session: 7 },
             Msg::Pong { client_us: 1, host_us: 2 },
             Msg::Bye { reason: "x".into() },

@@ -43,6 +43,8 @@ pub struct Settings {
     pub pace_mbps: u32,
     /// Answer LAN discovery broadcasts.
     pub discovery: bool,
+    /// Share clipboard text with the connected device.
+    pub clipboard: bool,
 }
 
 impl Default for Settings {
@@ -55,6 +57,7 @@ impl Default for Settings {
             show_cursor: false,
             pace_mbps: 0,
             discovery: true,
+            clipboard: true,
         }
     }
 }

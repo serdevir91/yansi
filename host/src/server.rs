@@ -1,7 +1,7 @@
 //! Network side of the host: TCP control/pairing, UDP video, capture -> encode -> send.
 
 use crate::state::{log, HostState, SessionInfo};
-use crate::{capture, input, vt};
+use crate::{capture, clipboard, input, vt};
 use anyhow::{bail, Result};
 use chacha20poly1305::ChaCha20Poly1305;
 use proto::crypto::{self, SealedReader, SealedWriter, SessionKeys, CH_UDP, MODE_PAIR};
@@ -431,6 +431,38 @@ fn stream_session(
         })
     };
 
+    // Clipboard: Mac -> client when it changes here; client -> Mac below.
+    let last_clip: Arc<Mutex<(i64, String)>> = Arc::new(Mutex::new((clipboard::change_count(), String::new())));
+    let clip_thread = {
+        let stop = stop.clone();
+        let writer = writer.clone();
+        let last_clip = last_clip.clone();
+        let state = sh.state.clone();
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(300));
+                if !state.settings.lock().unwrap().clipboard {
+                    continue;
+                }
+                let cc = clipboard::change_count();
+                let mut lc = last_clip.lock().unwrap();
+                if cc == lc.0 {
+                    continue;
+                }
+                lc.0 = cc;
+                let Some(text) = clipboard::get_text() else { continue };
+                if text == lc.1 || text.len() > proto::msg::MAX_CLIPBOARD {
+                    continue;
+                }
+                lc.1 = text.clone();
+                drop(lc);
+                if writer.lock().unwrap().send(&Msg::Clipboard { text }.encode()).is_err() {
+                    break;
+                }
+            }
+        })
+    };
+
     let mut inj = input::Injector::new(display_id);
     let res: Result<()> = loop {
         let m = match reader.recv().and_then(|b| Msg::decode(&b)) {
@@ -454,9 +486,18 @@ fn stream_session(
             Msg::Scroll { dx, dy, pixels } => inj.scroll(dx, dy, pixels),
             Msg::Key { keycode, down } => inj.key(keycode, down),
             Msg::ReleaseAll => inj.release_all(),
+            Msg::Text { text } => inj.type_text(&text),
+            Msg::Clipboard { text } => {
+                if sh.state.settings.lock().unwrap().clipboard && text.len() <= proto::msg::MAX_CLIPBOARD {
+                    let mut lc = last_clip.lock().unwrap();
+                    clipboard::set_text(&text);
+                    *lc = (clipboard::change_count(), text);
+                }
+            }
             _ => {}
         }
     };
+    let _ = clip_thread;
     inj.release_all();
     stop.store(true, Ordering::SeqCst);
     drop(cap);

@@ -2,12 +2,13 @@
 
 Low-latency remote desktop for your own Mac over your home Wi-Fi or LAN, written in Rust.
 The Mac streams its screen as hardware-encoded H.264. You control it from a Windows PC
-(or another Mac) with mouse and keyboard. It works like Parsec, but there is no account,
+(or another Mac) with mouse and keyboard, or from an Android phone or tablet by touch. It works like Parsec, but there is no account,
 no cloud relay and no third-party server: the client connects straight to your Mac.
 
-> **Status: v0.2, early.** Video, input, a settings window on both sides and pairing with a
-> 6-digit code work. Audio, clipboard sync and hardware decoding on Windows are not done yet
-> (see [Roadmap](#roadmap)).
+> **Status: v0.3, early.** Video, input, clipboard sync, pairing with a 6-digit code, a
+> settings window on every side and an Android app work. Audio and hardware decoding on
+> Windows are not done yet (see [Roadmap](#roadmap)). v0.3 changed the protocol: update the
+> Mac and every client together (0.2 clients cannot connect to a 0.3 Mac).
 
 ## Features
 
@@ -24,9 +25,19 @@ no cloud relay and no third-party server: the client connects straight to your M
   ChaCha20-Poly1305.
 - **No terminal needed.** The Mac side is a menu-bar app with a settings window. The client
   has a start screen that finds Macs on your network, pairs, connects and holds all settings.
-- **Full control.** Mouse, double-click, drag, scroll (wheel and touchpad) and keyboard.
-  Keys are sent by physical position, so any layout works when both sides use the same one.
-  An optional Ctrl↔Cmd swap helps Windows users.
+- **Full control.** Mouse (including the back/forward side buttons), double-click, drag,
+  scroll (wheel and touchpad) and keyboard. On Windows the whole keyboard goes to the Mac while
+  the Yansi window has focus, including the Windows key, Alt+Tab, Alt+F4 and Ctrl+Esc.
+  Keys are sent by physical position, so set the Mac's input source to the same layout as the
+  Windows keyboard (for example Turkish Q on both). An optional Ctrl↔Cmd swap helps Windows users.
+- **Fullscreen with F11.** F11 switches the stream window to fullscreen and back.
+- **Shared clipboard.** Text you copy on one side can be pasted on the other (can be turned off
+  on both sides).
+- **Android app.** The Mac acts like a touchscreen: tap to click, long press for right click,
+  drag, two fingers to scroll, pinch to zoom. A trackpad mode moves a cursor like a laptop
+  touchpad. One button opens the phone keyboard with a row of Esc, Tab, Ctrl, ⌥, ⌘, ⇧, arrows
+  and F1 to F12. Copy and Paste buttons move text between the phone and the Mac. Video uses
+  the phone's hardware decoder.
 - **Light on the Mac.** It uses the hardware encoder, keeps the display awake only while a
   client is connected, and sends a sharper refinement frame when the screen stops changing.
 
@@ -70,8 +81,8 @@ your Mac**.
 ## Requirements
 
 - **Host:** a Mac with Apple Silicon, macOS 13 or newer.
-- **Client:** Windows 10/11 x64 with a DirectX 12 or Vulkan capable GPU, or a Mac with
-  Apple Silicon.
+- **Client:** Windows 10/11 x64 with a DirectX 12 or Vulkan capable GPU, a Mac with
+  Apple Silicon, or Android 8.0 or newer (arm64 or x86_64).
 - Both devices on the same network. Discovery uses a UDP broadcast on port 9300. 5 GHz or 6 GHz Wi-Fi, or Ethernet on the Mac, is
   recommended.
 
@@ -123,15 +134,28 @@ VPN), enter its address under **Add a Mac by address**.
 
 Use `yansi-<version>-macos-arm64.tar.gz`. It has the same start screen as on Windows.
 
+### Android client
+
+1. Download `yansi-<version>-android.apk` from [Releases](../../releases) on the phone and open
+   it. Allow installing from this source when Android asks.
+2. Open Yansi. Your Mac appears under **Macs on this network**. Tap **Pair**, then type the code
+   from **Pair New Device** on the Mac.
+3. In the stream, tap the **• • •** handle at the top for the toolbar: Keyboard, Copy, Paste,
+   Touch/Trackpad mode, Fit, Stats and disconnect. A Bluetooth or USB keyboard and mouse work too.
+
 ## Usage
 
 While connected:
 
 | Hotkey | Action |
 |---|---|
+| `F11` | Toggle fullscreen |
 | `Ctrl+Alt+Shift+M` | Open the menu: live stats, bitrate, keyboard options, fullscreen, disconnect |
-| `Ctrl+Alt+Shift+F` | Toggle fullscreen |
+| `Ctrl+Alt+Shift+F` | Toggle fullscreen (same as F11) |
 | `Ctrl+Alt+Shift+Q` | Disconnect (back to the start screen) |
+
+Every other key, the Windows key included, goes to the Mac. F11 is kept for fullscreen and is
+not sent to the Mac.
 
 The window title shows fps, received Mbit/s and round-trip time. The menu adds estimated
 latency (capture to display), decode time, frames rebuilt by FEC and frames lost.
@@ -184,6 +208,12 @@ brew install mingw-w64 nasm
 rustup target add x86_64-pc-windows-gnu
 ./scripts/build_windows.sh           # -> dist/windows/yansi.exe
 
+# Android app (Android SDK + NDK, Java 17+)
+rustup target add aarch64-linux-android x86_64-linux-android
+./scripts/build_android.sh           # -> dist/android/yansi-<v>.apk
+# Release signing reads android/keystore.properties (storeFile, storePassword,
+# keyAlias, keyPassword). Without it the APK is debug-signed. Never commit it.
+
 # Tests
 cargo test -p proto
 ```
@@ -203,9 +233,9 @@ Then remove *Yansi Host* from Screen Recording and Accessibility in System Setti
 
 - Hardware H.264 decoding on Windows (Media Foundation / D3D11)
 - Audio streaming (ScreenCaptureKit audio + Opus)
-- Clipboard sync
 - Remote cursor shape
-- Capturing the Windows key and Alt+Tab while focused
+- Images and files in the clipboard
+- iOS client
 
 ## Licensing notes
 

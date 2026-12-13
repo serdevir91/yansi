@@ -30,6 +30,8 @@ pub struct Conn {
     pub ctrl: Sender<Msg>,
     pub frames: Receiver<Frame>,
     pub stats: Arc<Stats>,
+    /// Messages from the host other than pongs (clipboard, bye).
+    pub host_msgs: Receiver<Msg>,
     tcp: TcpStream,
 }
 
@@ -132,7 +134,8 @@ pub fn connect(host: &str, key: &[u8; 32], device_id: &[u8; 16], o: &Options) ->
             stats.closed.store(true, Ordering::SeqCst);
         });
     }
-    // Control reader (pongs -> RTT + clock offset).
+    // Control reader (pongs -> RTT + clock offset, everything else -> host_msgs).
+    let (host_tx, host_rx) = mpsc::channel::<Msg>();
     {
         let stats = stats.clone();
         std::thread::spawn(move || {
@@ -143,6 +146,10 @@ pub fn connect(host: &str, key: &[u8; 32], device_id: &[u8; 16], o: &Options) ->
                     Ok(m) => m,
                     Err(_) => break,
                 };
+                if !matches!(m, Msg::Pong { .. }) {
+                    let _ = host_tx.send(m);
+                    continue;
+                }
                 if let Msg::Pong { client_us, host_us } = m {
                     let now = proto::now_us();
                     let rtt = now.saturating_sub(client_us);
@@ -201,7 +208,7 @@ pub fn connect(host: &str, key: &[u8; 32], device_id: &[u8; 16], o: &Options) ->
         std::thread::spawn(move || video_rx(udp, h2c, stats, ctrl, frame_tx, drop_pct));
     }
 
-    Ok(Conn { width: width as u32, height: height as u32, ctrl: ctrl_tx, frames: frame_rx, stats, tcp })
+    Ok(Conn { width: width as u32, height: height as u32, ctrl: ctrl_tx, frames: frame_rx, stats, host_msgs: host_rx, tcp })
 }
 
 fn video_rx(udp: UdpSocket, h2c: ChaCha20Poly1305, stats: Arc<Stats>, ctrl: Sender<Msg>, out: Sender<Frame>, drop_pct: u8) {

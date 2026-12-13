@@ -1,6 +1,6 @@
 # Yansi: agent notes
 
-Low-latency remote desktop: macOS host, Windows/macOS client, same LAN. Rust workspace.
+Low-latency remote desktop: macOS host, Windows/macOS/Android client, same LAN. Rust workspace.
 Personal/LAN tool, not a store app (no IAP/review/update baseline).
 
 ## Layout
@@ -13,15 +13,24 @@ Personal/LAN tool, not a store app (no IAP/review/update baseline).
   CGEvents. `state.rs` settings/devices/pairing/status (JSON in `~/Library/Application Support/Yansi`),
   `ui.rs` eframe window + tray-icon menu, `login.rs` start-at-login LaunchAgent, `main.rs` CLI +
   single-instance socket (`host.sock`: `show`, `pair`).
-- `client/` (`yansi`, Windows + macOS): `net.rs` TCP control + UDP receive/FEC/loss -> keyframe
-  request, pairing; `main.rs` winit app (launcher / streaming states) + openh264 decode thread;
+- `clientcore/`: shared by desktop + Android. `net.rs` TCP control + UDP receive/FEC/loss ->
+  keyframe request, pairing, `Conn.host_msgs` (host clipboard); `lib.rs` discovery.
+- `host/clipboard.rs`: NSPasteboard text (change count polled every 300 ms, echo-guarded).
+  `input.rs` also types Unicode text (Msg::Text, used by the Android keyboard).
+- `client/` (`yansi`, Windows + macOS): `main.rs` winit app (launcher / streaming states) + openh264 decode thread;
   `ui.rs` egui launcher, pair dialog, settings, in-stream menu; `render.rs` wgpu 30 I420 -> RGB
   (BT.709 limited) + egui-wgpu overlay; `config.rs` client.json (saved Macs, settings), discovery;
-  `keymap.rs` physical key -> macOS kVK codes.
+  `keymap.rs` physical key -> macOS kVK codes; `winhook.rs` (Windows) WH_KEYBOARD_LL hook that
+  swallows every key while the stream window is focused (Win, Alt+Tab, ...), drops the fake
+  LCtrl of AltGr (scan 0x21D), and maps F11 / Ctrl+Alt+Shift+M/F/Q to hotkeys.
+- `android/`: Gradle app (AGP 9.1, no androidx, Kotlin in `app/src/main/java/com/erdevirlabs/yansi`)
+  + `android/rust` cdylib `libyansi.so` (JNI `Native.kt`, wraps clientcore). `Decoder.kt`
+  MediaCodec (csd from the keyframe SPS/PPS), `StreamActivity.kt` touch/trackpad gestures,
+  toolbar, keys bar, IME -> Msg::Text, clipboard; `MainActivity.kt` launcher/pair/settings.
 
 ## Protocol
 - One port (default 9300) for TCP control and UDP video.
-- TCP: plaintext hello (MAGIC, VERSION=2, mode 0 session / 1 pair, device id, nonce), then every
+- TCP: plaintext hello (MAGIC, VERSION=3, mode 0 session / 1 pair, device id, nonce), then every
   message sealed with that device's key; the first client message (Hello) proves the key.
   Device id all-zero = legacy master key file (off unless created in Advanced).
   Pair mode only works while the Mac shows a code (2 min, 3 wrong codes close it). At most 4 unauthenticated connections; failed auth waits 1 s.
@@ -36,8 +45,10 @@ Personal/LAN tool, not a store app (no IAP/review/update baseline).
 - Host install/update: `scripts/install_host.sh [prebuilt-yansi-host]` (signs
   `~/Applications/Yansi Host.app` with the local identity from `scripts/make_signing_identity.sh`,
   LaunchAgent `com.erdevirlabs.yansi.host`, log `~/Library/Logs/yansi-host.log`).
-- Release artifacts: `scripts/release.sh <version>` -> `dist/release/` (Windows zip, macOS host
-  tarball, macOS client). Needs `brew install mingw-w64 nasm` and the `x86_64-pc-windows-gnu` target.
+- Release artifacts: `scripts/release.sh <version>` -> `dist/release/` (Windows zip + exe, macOS
+  host tarball, macOS client, Android APK). Android: `scripts/build_android.sh [debug]`; release
+  signing via gitignored `android/keystore.properties` (keystore + backup in
+  `~/SigningBackup/yansi`, never in git; losing it means users must reinstall). Needs `brew install mingw-w64 nasm` and the `x86_64-pc-windows-gnu` target.
 - Tests: `cargo test -p proto`. Loopback: `yansi-host pair` prints a code, then
   `target/release/yansi 127.0.0.1 --code <code>`; later `target/release/yansi 127.0.0.1:9300`.
   Set View only in the client settings first or keep the mouse off the window (feedback loop).
@@ -54,7 +65,10 @@ Personal/LAN tool, not a store app (no IAP/review/update baseline).
   `release.sh` fails if the master key or any paired-device key appears in an artifact.
 - egui needs the `default_fonts` feature in the client (without it all text is boxes).
 - egui texture deltas must be applied every frame even if the surface frame is skipped.
+- Protocol changes bump `proto::VERSION`; desktop, Android and host must ship together.
+- Emulator tests: agent-device sets its own invisible IME, so the phone keyboard never shows;
+  switch with `adb shell ime set ...LatinIME` for a visual check, then switch back.
 
 ## Next
 Windows hardware decode (Media Foundation / D3D11) if openh264 is slow, audio (SCK audio + Opus),
-clipboard sync, remote cursor shape, Win-key capture hook.
+remote cursor shape, image/file clipboard. The Windows hook is untested on real hardware.

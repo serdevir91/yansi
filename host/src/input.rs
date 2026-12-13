@@ -6,14 +6,14 @@ use core_graphics::event::{
 };
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use core_graphics::geometry::CGPoint;
-use proto::msg::{BTN_LEFT, BTN_MIDDLE, BTN_RIGHT};
+use proto::msg::{BTN_BACK, BTN_FORWARD, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT};
 use std::collections::HashSet;
 use std::time::Instant;
 
 pub struct Injector {
     display: CGDisplay,
     pos: CGPoint,
-    buttons: [bool; 3],
+    buttons: [bool; 5],
     keys: HashSet<u16>,
     flags: CGEventFlags,
     last_click: Option<(u8, Instant, CGPoint, i64)>,
@@ -38,7 +38,7 @@ impl Injector {
         Self {
             display,
             pos: CGPoint::new(b.origin.x + b.size.width / 2.0, b.origin.y + b.size.height / 2.0),
-            buttons: [false; 3],
+            buttons: [false; 5],
             keys: HashSet::new(),
             flags: CGEventFlags::CGEventFlagNull,
             last_click: None,
@@ -67,7 +67,7 @@ impl Injector {
             (CGEventType::LeftMouseDragged, CGMouseButton::Left)
         } else if self.buttons[1] {
             (CGEventType::RightMouseDragged, CGMouseButton::Right)
-        } else if self.buttons[2] {
+        } else if self.buttons[2..].iter().any(|&b| b) {
             (CGEventType::OtherMouseDragged, CGMouseButton::Center)
         } else {
             (CGEventType::MouseMoved, CGMouseButton::Left)
@@ -87,6 +87,8 @@ impl Injector {
             (BTN_RIGHT, false) => (CGEventType::RightMouseUp, CGMouseButton::Right),
             (BTN_MIDDLE, true) => (CGEventType::OtherMouseDown, CGMouseButton::Center),
             (BTN_MIDDLE, false) => (CGEventType::OtherMouseUp, CGMouseButton::Center),
+            (BTN_BACK | BTN_FORWARD, true) => (CGEventType::OtherMouseDown, CGMouseButton::Center),
+            (BTN_BACK | BTN_FORWARD, false) => (CGEventType::OtherMouseUp, CGMouseButton::Center),
             _ => return,
         };
         let idx = button as usize;
@@ -112,6 +114,10 @@ impl Injector {
         if let Some(src) = Self::source() {
             if let Ok(ev) = CGEvent::new_mouse_event(src, ty, self.pos, btn) {
                 ev.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, clicks);
+                if button >= BTN_BACK {
+                    // Other buttons 3/4 are back/forward in browsers and Finder.
+                    ev.set_integer_value_field(EventField::MOUSE_EVENT_BUTTON_NUMBER, button as i64);
+                }
                 self.post(ev);
             }
         }
@@ -172,13 +178,58 @@ impl Injector {
         }
     }
 
+    /// Type text as Unicode, independent of the Mac keyboard layout.
+    pub fn type_text(&mut self, text: &str) {
+        let Some(src) = Self::source() else { return };
+        let mut chunk: Vec<u16> = Vec::new();
+        let flush = |chunk: &mut Vec<u16>| {
+            if chunk.is_empty() {
+                return;
+            }
+            for down in [true, false] {
+                if let Ok(ev) = CGEvent::new_keyboard_event(src.clone(), 0, down) {
+                    ev.set_string_from_utf16_unchecked(chunk);
+                    ev.set_flags(CGEventFlags::CGEventFlagNull);
+                    ev.post(CGEventTapLocation::HID);
+                }
+            }
+            chunk.clear();
+        };
+        for c in text.chars() {
+            let special = match c {
+                '\n' | '\r' => Some(36u16), // Return
+                '\t' => Some(48),           // Tab
+                '\u{8}' => Some(51),        // Backspace
+                _ => None,
+            };
+            if let Some(k) = special {
+                flush(&mut chunk);
+                for down in [true, false] {
+                    if let Ok(ev) = CGEvent::new_keyboard_event(src.clone(), k, down) {
+                        ev.set_flags(CGEventFlags::CGEventFlagNull);
+                        ev.post(CGEventTapLocation::HID);
+                    }
+                }
+                continue;
+            }
+            let mut buf = [0u16; 2];
+            let units = c.encode_utf16(&mut buf);
+            // CGEvent strings hold up to 20 UTF-16 units.
+            if chunk.len() + units.len() > 20 {
+                flush(&mut chunk);
+            }
+            chunk.extend_from_slice(units);
+        }
+        flush(&mut chunk);
+    }
+
     /// Release every held key and button (on disconnect or client focus loss).
     pub fn release_all(&mut self) {
         let keys: Vec<u16> = self.keys.iter().copied().collect();
         for k in keys {
             self.key(k, false);
         }
-        for b in 0..3u8 {
+        for b in 0..5u8 {
             if self.buttons[b as usize] {
                 self.mouse_button(b, false);
             }

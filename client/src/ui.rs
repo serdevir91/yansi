@@ -116,7 +116,7 @@ fn launcher(app: &mut App, ui: &mut egui::Ui) {
                 ui.add_space(10.0);
                 ui.label(
                     RichText::new(
-                        "While connected: Ctrl + Alt + Shift + M opens the menu, + F toggles fullscreen, + Q disconnects.",
+                        "While connected: F11 toggles fullscreen, Ctrl + Alt + Shift + M opens the menu, Ctrl + Alt + Shift + Q disconnects.",
                     )
                     .color(DIM)
                     .small(),
@@ -337,6 +337,9 @@ fn settings(app: &mut App, ui: &mut egui::Ui) {
         ui.checkbox(&mut s.swap_ctrl_cmd, "Ctrl works as Cmd (Ctrl+C copies)");
         ui.checkbox(&mut s.iso_swap, "Swap the < > key and the key under Esc");
 
+        section(ui, "Clipboard");
+        ui.checkbox(&mut s.share_clipboard, "Share copied text with the Mac (both ways)");
+
         section(ui, "Window");
         ui.checkbox(&mut s.fullscreen, "Go fullscreen when connected");
         ui.checkbox(&mut s.vsync, "VSync (smoother, about 1 frame more delay)");
@@ -368,7 +371,7 @@ fn overlay(app: &mut App, ui: &mut egui::Ui) {
                     .corner_radius(CornerRadius::same(20))
                     .inner_margin(egui::Margin::symmetric(14, 6))
                     .show(ui, |ui| {
-                        ui.label(RichText::new("Ctrl + Alt + Shift + M  opens the Yansi menu").color(Color32::WHITE));
+                        ui.label(RichText::new("F11 fullscreen  ·  Ctrl + Alt + Shift + M  Yansi menu").color(Color32::WHITE));
                     });
             });
         return;

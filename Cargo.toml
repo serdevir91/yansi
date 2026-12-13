@@ -1,5 +1,6 @@
 [workspace]
-members = ["proto", "host", "client"]
+members = [
+    "clientcore", "proto", "host", "client", "android/rust"]
 resolver = "2"
 
 [profile.release]

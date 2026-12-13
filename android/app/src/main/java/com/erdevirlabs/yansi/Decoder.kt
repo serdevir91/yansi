@@ -1,0 +1,148 @@
+package com.erdevirlabs.yansi
+
+import android.media.MediaCodec
+import android.media.MediaFormat
+import android.os.Build
+import android.util.Log
+import android.view.Surface
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+/**
+ * Pulls Annex-B H.264 frames from the Rust core and decodes them with the hardware
+ * decoder straight onto the Surface. Every frame is shown as soon as it is decoded.
+ */
+class Decoder(private val handle: Long, private val surface: Surface, private val onClosed: () -> Unit) : Thread("yansi-decode") {
+    @Volatile var running = true
+    @Volatile var framesShown = 0L
+    @Volatile var decodeUsSum = 0L
+    private var codec: MediaCodec? = null
+    private var buf: ByteBuffer = ByteBuffer.allocateDirect(2 shl 20).order(ByteOrder.nativeOrder())
+    private var pts = 0L
+    private val queuedAt = HashMap<Long, Long>()
+
+    override fun run() {
+        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY)
+        val info = MediaCodec.BufferInfo()
+        while (running) {
+            val n = Native.nextFrame(handle, buf, 50)
+            when {
+                n == -1 -> { running = false; onClosed(); break }
+                n == -2 -> { drain(info); continue }
+                n < -16 -> { buf = ByteBuffer.allocateDirect(-(n + 16) + 65536).order(ByteOrder.nativeOrder()); continue }
+            }
+            val key = Native.frameFlags(handle) and 1 != 0
+            val data = ByteArray(n)
+            buf.position(0)
+            buf.get(data, 0, n)
+            try {
+                if (codec == null) {
+                    if (!key) { Native.requestKeyframe(handle); continue }
+                    codec = create(data) ?: continue
+                }
+                feed(data, key)
+                drain(info)
+            } catch (e: Exception) {
+                Log.w("yansi", "decoder error, restarting", e)
+                release()
+                Native.requestKeyframe(handle)
+            }
+        }
+        release()
+    }
+
+    private fun create(keyframe: ByteArray): MediaCodec? {
+        val nals = splitNals(keyframe)
+        val sps = nals.firstOrNull { it.size > 4 && (it[4].toInt() and 0x1F) == 7 } ?: return null
+        val pps = nals.firstOrNull { it.size > 4 && (it[4].toInt() and 0x1F) == 8 } ?: return null
+        val w = Native.width(handle).coerceAtLeast(16)
+        val h = Native.height(handle).coerceAtLeast(16)
+        val fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h)
+        fmt.setByteBuffer("csd-0", ByteBuffer.wrap(sps))
+        fmt.setByteBuffer("csd-1", ByteBuffer.wrap(pps))
+        fmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 4 shl 20)
+        if (Build.VERSION.SDK_INT >= 30) fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+        fmt.setInteger(MediaFormat.KEY_PRIORITY, 0)
+        fmt.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
+        // Vendor low-latency switches; unknown keys are ignored.
+        fmt.setInteger("vendor.qti-ext-dec-low-latency.enable", 1)
+        fmt.setInteger("vendor.rtc-ext-dec-low-latency.enable", 1)
+        val c = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        try {
+            c.configure(fmt, surface, null, 0)
+        } catch (e: Exception) {
+            // Some decoders refuse the vendor keys: retry with the plain format.
+            c.release()
+            val plain = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h)
+            plain.setByteBuffer("csd-0", ByteBuffer.wrap(sps))
+            plain.setByteBuffer("csd-1", ByteBuffer.wrap(pps))
+            plain.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 4 shl 20)
+            val c2 = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            c2.configure(plain, surface, null, 0)
+            c2.start()
+            return c2
+        }
+        c.start()
+        return c
+    }
+
+    private fun feed(data: ByteArray, key: Boolean) {
+        val c = codec ?: return
+        val idx = c.dequeueInputBuffer(20_000)
+        if (idx < 0) {
+            // Decoder is behind: drop this frame and resync on the next keyframe.
+            Native.requestKeyframe(handle)
+            return
+        }
+        val ib = c.getInputBuffer(idx) ?: return
+        ib.clear()
+        ib.put(data)
+        pts += 16_666
+        queuedAt[pts] = System.nanoTime()
+        c.queueInputBuffer(idx, 0, data.size, pts, if (key) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
+    }
+
+    private fun drain(info: MediaCodec.BufferInfo) {
+        val c = codec ?: return
+        while (true) {
+            val idx = c.dequeueOutputBuffer(info, 0)
+            if (idx >= 0) {
+                queuedAt.remove(info.presentationTimeUs)?.let { decodeUsSum += (System.nanoTime() - it) / 1000 }
+                c.releaseOutputBuffer(idx, true)
+                framesShown++
+            } else if (idx == MediaCodec.INFO_TRY_AGAIN_LATER) {
+                break
+            }
+        }
+        if (queuedAt.size > 120) queuedAt.clear()
+    }
+
+    private fun release() {
+        try { codec?.stop() } catch (_: Exception) {}
+        try { codec?.release() } catch (_: Exception) {}
+        codec = null
+    }
+
+    companion object {
+        /** Split Annex-B data into NAL units, each keeping its 4-byte start code. */
+        fun splitNals(d: ByteArray): List<ByteArray> {
+            val starts = ArrayList<Int>()
+            var i = 0
+            while (i + 3 < d.size) {
+                if (d[i].toInt() == 0 && d[i + 1].toInt() == 0) {
+                    if (d[i + 2].toInt() == 1) { starts.add(i); i += 3; continue }
+                    if (d[i + 2].toInt() == 0 && d[i + 3].toInt() == 1) { starts.add(i); i += 4; continue }
+                }
+                i++
+            }
+            val out = ArrayList<ByteArray>()
+            for ((k, s) in starts.withIndex()) {
+                val e = if (k + 1 < starts.size) starts[k + 1] else d.size
+                val three = d[s + 2].toInt() == 1
+                val body = d.copyOfRange(if (three) s + 3 else s + 4, e)
+                out.add(byteArrayOf(0, 0, 0, 1) + body)
+            }
+            return out
+        }
+    }
+}

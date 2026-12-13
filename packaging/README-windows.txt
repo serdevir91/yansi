@@ -8,7 +8,9 @@ Yansi client for Windows
    On the Mac: menu-bar icon > Pair New Device. Type the 6-digit code it shows.
    Done: from now on click Connect.
 
-While connected: Ctrl+Alt+Shift+M opens the menu (stats, bitrate, disconnect),
-Ctrl+Alt+Shift+F toggles fullscreen, Ctrl+Alt+Shift+Q disconnects.
+While connected: F11 toggles fullscreen, Ctrl+Alt+Shift+M opens the menu (stats,
+bitrate, disconnect), Ctrl+Alt+Shift+Q disconnects. All other keys, the Windows key and
+Alt+Tab included, go to the Mac. Set the Mac's input source to the same layout as this
+keyboard. Copied text is shared both ways (turn off under Settings > Clipboard).
 Settings (bitrate, frame rate, keyboard) are in the Settings panel of the start screen.
 Saved Macs and settings: %APPDATA%\Yansi\client.json (keep it private).

@@ -3,15 +3,16 @@
 
 mod config;
 mod keymap;
-mod net;
 mod render;
 mod ui;
+#[cfg(windows)]
+mod winhook;
 
 use anyhow::Result;
 use clap::Parser;
 use config::{Config, SavedHost};
-use net::{Conn, Options, Stats};
-use proto::msg::{Msg, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT};
+use clientcore::net::{self, Conn, Options, Stats};
+use proto::msg::{Msg, BTN_BACK, BTN_FORWARD, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT};
 use render::{Renderer, UiPaint, YuvFrame};
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
@@ -40,8 +41,16 @@ struct Args {
     drop_pct: u8,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum Hotkey {
+    Menu,
+    Fullscreen,
+    Disconnect,
+}
+
 pub enum UserEvent {
     Frame,
+    Hotkey(Hotkey),
     Closed(u64),
     Connected(u64, std::result::Result<Conn, String>),
     Paired(std::result::Result<SavedHost, String>),
@@ -127,6 +136,9 @@ pub struct App {
     last_lost: u64,
     last_fec: u64,
     mods_down: [bool; 3], // ctrl, alt, shift (for hotkeys)
+    /// Windows keyboard hook installed / currently routing keys to the Mac.
+    hook_ok: bool,
+    hook_on: Option<(bool, bool)>,
 }
 
 impl App {
@@ -413,6 +425,8 @@ impl App {
                     MouseButton::Left => BTN_LEFT,
                     MouseButton::Right => BTN_RIGHT,
                     MouseButton::Middle => BTN_MIDDLE,
+                    MouseButton::Back => BTN_BACK,
+                    MouseButton::Forward => BTN_FORWARD,
                     _ => return,
                 };
                 self.send(Msg::MouseButton { button: b, down: *state == ElementState::Pressed });
@@ -443,6 +457,12 @@ impl App {
 
     /// Ctrl+Alt+Shift + M (menu) / F (fullscreen) / Q (disconnect). True if handled.
     fn hotkey_key(&mut self, code: KeyCode, down: bool) -> bool {
+        if code == KeyCode::F11 {
+            if down {
+                self.toggle_fullscreen();
+            }
+            return true;
+        }
         match code {
             KeyCode::ControlLeft | KeyCode::ControlRight => self.mods_down[0] = down,
             KeyCode::AltLeft | KeyCode::AltRight => self.mods_down[1] = down,
@@ -489,6 +509,10 @@ impl ApplicationHandler<UserEvent> for App {
                 return;
             }
         }
+        #[cfg(windows)]
+        {
+            self.hook_ok = winhook::install();
+        }
         self.egui_state = Some(egui_winit::State::new(
             self.egui_ctx.clone(),
             egui::ViewportId::ROOT,
@@ -504,6 +528,14 @@ impl ApplicationHandler<UserEvent> for App {
         let _ = el;
         match ev {
             UserEvent::Frame => self.redraw(),
+            UserEvent::Hotkey(h) => match h {
+                Hotkey::Menu => {
+                    let open = !self.menu_open;
+                    self.set_menu(open);
+                }
+                Hotkey::Fullscreen => self.toggle_fullscreen(),
+                Hotkey::Disconnect => self.end_session(None),
+            },
             UserEvent::Closed(sid) => {
                 if self.session.as_ref().is_some_and(|s| s.sid == sid) {
                     let name = self.session.as_ref().unwrap().name.clone();
@@ -571,6 +603,7 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        self.sync_hook();
         if self.session.is_none() && self.renderer.is_some() && self.last_discover.elapsed() > Duration::from_secs(15) {
             self.discover();
         }
@@ -650,6 +683,38 @@ impl ApplicationHandler<UserEvent> for App {
 }
 
 impl App {
+    /// Route keys through the Windows hook only while streaming with the menu closed.
+    fn sync_hook(&mut self) {
+        if !self.hook_ok {
+            return;
+        }
+        let s = &self.cfg.settings;
+        let want = self.session.is_some() && !self.menu_open && !s.view_only;
+        let key = want.then_some((s.swap_ctrl_cmd, s.iso_swap));
+        if key == self.hook_on {
+            return;
+        }
+        self.hook_on = key;
+        #[cfg(windows)]
+        {
+            use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            let target = match (key, &self.session, self.window()) {
+                (Some((swap, iso)), Some(sess), Some(w)) => match w.window_handle().map(|h| h.as_raw()) {
+                    Ok(RawWindowHandle::Win32(h)) => Some(winhook::Target {
+                        ctrl: sess.conn.ctrl.clone(),
+                        proxy: self.proxy.clone(),
+                        hwnd: h.hwnd.get(),
+                        swap_ctrl_cmd: swap,
+                        iso_swap: iso,
+                    }),
+                    _ => None,
+                },
+                _ => None,
+            };
+            winhook::set_target(target);
+        }
+    }
+
     fn begin_session(&mut self, sid: u64, name: String, mut conn: Conn) {
         let frames = std::mem::replace(&mut conn.frames, std::sync::mpsc::channel().1);
         spawn_decoder(sid, frames, conn.ctrl.clone(), self.latest.clone(), self.proxy.clone(), conn.stats.clone());
@@ -665,6 +730,9 @@ impl App {
                     fs = true;
                 }
             }
+        }
+        if self.cfg.settings.share_clipboard && !self.cfg.settings.view_only {
+            spawn_clipboard(&mut conn);
         }
         self.session = Some(Session { conn, sid, name, started: Instant::now(), we_went_fullscreen: fs });
         self.banner = None;
@@ -741,6 +809,38 @@ fn spawn_decoder(sid: u64, conn_frames: std::sync::mpsc::Receiver<proto::fec::Fr
     });
 }
 
+/// Two-way clipboard text sync for one session.
+fn spawn_clipboard(conn: &mut Conn) {
+    let host_msgs = std::mem::replace(&mut conn.host_msgs, std::sync::mpsc::channel().1);
+    let ctrl = conn.ctrl.clone();
+    let stats = conn.stats.clone();
+    std::thread::spawn(move || {
+        let Ok(mut cb) = arboard::Clipboard::new() else { return };
+        // Only changes after connecting are shared.
+        let mut last = cb.get_text().unwrap_or_default();
+        while !stats.closed.load(Ordering::SeqCst) {
+            match host_msgs.recv_timeout(Duration::from_millis(400)) {
+                Ok(Msg::Clipboard { text }) => {
+                    if text != last && cb.set_text(text.clone()).is_ok() {
+                        last = text;
+                    }
+                }
+                Ok(_) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(_) => break,
+            }
+            if let Ok(t) = cb.get_text() {
+                if t != last && !t.is_empty() && t.len() <= proto::msg::MAX_CLIPBOARD {
+                    last = t.clone();
+                    if ctrl.send(Msg::Clipboard { text: t }).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+}
+
 fn run() -> Result<()> {
     let args = Args::parse();
     let mut cfg = Config::load();
@@ -803,6 +903,8 @@ fn run() -> Result<()> {
         last_lost: 0,
         last_fec: 0,
         mods_down: [false; 3],
+        hook_ok: false,
+        hook_on: None,
     };
     if let Some(h) = initial_connect {
         app.start_connect(h);
