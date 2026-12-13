@@ -1,54 +1,18 @@
 //! Network side of the host: TCP control/pairing, UDP video, capture -> encode -> send.
 
 use crate::state::{log, HostState, SessionInfo};
-use crate::{capture, clipboard, input, vt};
+use crate::platform::{capture, clipboard, encoder, input, sys};
 use anyhow::{bail, Result};
 use chacha20poly1305::ChaCha20Poly1305;
 use proto::crypto::{self, SealedReader, SealedWriter, SessionKeys, CH_UDP, MODE_PAIR};
 use proto::fec::{self, RsCache, CLEAR_HDR, DISCOVER_LEN, KIND_ANNOUNCE, KIND_DISCOVER, KIND_PUNCH, KIND_VIDEO};
 use proto::msg::Msg;
 use proto::pair;
-use std::ffi::c_void;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-
-#[link(name = "CoreGraphics", kind = "framework")]
-unsafe extern "C" {
-    pub fn CGPreflightScreenCaptureAccess() -> bool;
-    fn CGRequestScreenCaptureAccess() -> bool;
-}
-#[link(name = "CoreFoundation", kind = "framework")]
-unsafe extern "C" {
-    fn CFRetain(p: *const c_void) -> *const c_void;
-    fn CFRelease(p: *const c_void);
-}
-
-pub fn check_permissions(prompt: bool) -> (bool, bool) {
-    let mut screen = unsafe { CGPreflightScreenCaptureAccess() };
-    if !screen && prompt {
-        screen = unsafe { CGRequestScreenCaptureAccess() };
-    }
-    let ax = input::accessibility_trusted(prompt);
-    (screen, ax)
-}
-
-/// A retained CVPixelBuffer.
-struct Retained(*mut c_void);
-unsafe impl Send for Retained {}
-impl Retained {
-    fn new(p: *mut c_void) -> Self {
-        unsafe { CFRetain(p) };
-        Self(p)
-    }
-}
-impl Drop for Retained {
-    fn drop(&mut self) {
-        unsafe { CFRelease(self.0) };
-    }
-}
 
 /// UDP-side view of the active session.
 struct UdpSession {
@@ -83,7 +47,7 @@ pub fn run(state: Arc<HostState>) -> Result<()> {
             bail!(msg);
         }
     };
-    set_socket_buffers(&udp);
+    sys::set_socket_buffers(&udp);
     state.status.lock().unwrap().listening = Some(addr.clone());
     state.notify();
     log(format!("listening on {addr}"));
@@ -132,22 +96,6 @@ pub fn run(state: Arc<HostState>) -> Result<()> {
 /// H.264 QP ceiling on the local network: text stays crisp after scrolling or window moves.
 const MAX_QP_LAN: i32 = 30;
 
-fn set_socket_buffers(s: &UdpSocket) {
-    use std::os::fd::AsRawFd;
-    let size: LibcInt = 4 * 1024 * 1024;
-    unsafe {
-        setsockopt(s.as_raw_fd(), SOL_SOCKET, SO_SNDBUF, &size as *const _ as *const c_void, 4);
-        setsockopt(s.as_raw_fd(), SOL_SOCKET, SO_RCVBUF, &size as *const _ as *const c_void, 4);
-    }
-}
-type LibcInt = i32;
-const SOL_SOCKET: i32 = 0xffff;
-const SO_SNDBUF: i32 = 0x1001;
-const SO_RCVBUF: i32 = 0x1002;
-unsafe extern "C" {
-    fn setsockopt(fd: i32, level: i32, name: i32, value: *const c_void, len: u32) -> i32;
-}
-
 fn udp_rx(sh: Arc<Shared>) {
     let mut buf = [0u8; 2048];
     let mut name = sh.state.host_name.clone().into_bytes();
@@ -190,22 +138,6 @@ fn udp_rx(sh: Arc<Shared>) {
             log(format!("video -> {src}"));
             s.addr = Some(src);
             s.keyframe.store(true, Ordering::SeqCst);
-        }
-    }
-}
-
-struct Caffeinate(Option<std::process::Child>);
-impl Caffeinate {
-    fn start() -> Self {
-        // Keep the display awake (and wake it) while a client is connected.
-        Self(std::process::Command::new("/usr/bin/caffeinate").args(["-d", "-i", "-u"]).spawn().ok())
-    }
-}
-impl Drop for Caffeinate {
-    fn drop(&mut self) {
-        if let Some(c) = self.0.as_mut() {
-            let _ = c.kill();
-            let _ = c.wait();
         }
     }
 }
@@ -278,15 +210,9 @@ fn session(sh: Arc<Shared>, mut stream: TcpStream) -> Result<()> {
     });
 
     let set = sh.state.settings.lock().unwrap().clone();
-    let display_id = capture::pick_display(set.display)
-        .or_else(|_| capture::pick_display(0))
-        .map(|d| d.display_id)
-        .unwrap_or_else(|_| core_graphics::display::CGDisplay::main().id);
-    let disp = core_graphics::display::CGDisplay::new(display_id);
-    let even = |v: f32| ((v.round() as u32) & !1).max(2);
-    let scale = set.scale.clamp(0.25, 1.0);
-    let width = even(disp.pixels_wide() as f32 * scale);
-    let height = even(disp.pixels_high() as f32 * scale);
+    let disp = capture::pick_display(set.display);
+    let display_id = disp.id;
+    let (width, height) = capture::stream_size(&disp, set.scale.clamp(0.25, 1.0));
     log(format!(
         "session {id} {device_name} from {peer}: {width}x{height}@{fps} {:.1} Mbps fec {fec_pct}%{}",
         bitrate_kbps as f32 / 1000.0,
@@ -312,7 +238,7 @@ fn session(sh: Arc<Shared>, mut stream: TcpStream) -> Result<()> {
         since: Instant::now(),
     });
     sh.state.notify();
-    let _awake = Caffeinate::start();
+    let _awake = sys::SessionAwake::start();
     // Internet paths: pace close to the bitrate instead of LAN line rate.
     let pace_mbps = if remote.is_some() && set.pace_mbps == 0 { (bitrate_kbps / 1000 * 2).max(8) } else { set.pace_mbps };
     let opts = StreamOpts { display_id, width, height, fps, bitrate_kbps, fec_pct, view_only, show_cursor: set.show_cursor, pace_mbps, shard, internet: remote.is_some() };
@@ -340,7 +266,7 @@ fn session(sh: Arc<Shared>, mut stream: TcpStream) -> Result<()> {
 }
 
 struct StreamOpts {
-    display_id: u32,
+    display_id: capture::DisplayId,
     width: u32,
     height: u32,
     fps: u32,
@@ -387,10 +313,10 @@ fn stream_session(
     h2c: ChaCha20Poly1305,
 ) -> Result<()> {
     let StreamOpts { display_id, width, height, fps, bitrate_kbps, fec_pct, view_only, show_cursor, pace_mbps, shard, internet } = o;
-    let (tx, rx) = mpsc::channel::<vt::EncodedFrame>();
+    let (tx, rx) = mpsc::channel::<encoder::EncodedFrame>();
     // QP cap only where bandwidth is plentiful (local network); internet paths adapt instead.
     let max_qp = if !internet { Some(MAX_QP_LAN) } else { None };
-    let encoder = Arc::new(vt::Encoder::new(width, height, fps, bitrate_kbps * 1000, max_qp, tx)?);
+    let encoder = Arc::new(encoder::Encoder::new(width, height, fps, bitrate_kbps * 1000, max_qp, tx)?);
     let stop = Arc::new(AtomicBool::new(false));
     let bitrate = Arc::new(AtomicU32::new(bitrate_kbps));
 
@@ -402,7 +328,8 @@ fn stream_session(
         std::thread::spawn(move || send_loop(sh, id, rx, cipher, fec_pct, bitrate, pace_mbps, shard))
     };
 
-    let last_pb: Arc<Mutex<Option<Retained>>> = Arc::new(Mutex::new(None));
+    // Last captured picture, re-encoded by the pump below.
+    let last_pb: Arc<Mutex<Option<capture::Frame>>> = Arc::new(Mutex::new(None));
     let last_encode = Arc::new(Mutex::new(Instant::now()));
     let refine = Arc::new(AtomicU32::new(0));
     // Static parts of the screen keep the quality of the frame they last changed in. While
@@ -416,14 +343,14 @@ fn stream_session(
         let last_pb = last_pb.clone();
         let last_encode = last_encode.clone();
         let refine = refine.clone();
-        capture::Capture::start(display_id, width, height, fps, show_cursor, move |pb| {
+        capture::Capture::start(display_id, width, height, fps, show_cursor, move |frame| {
             // Encode and remember the buffer under one lock, with the timestamp taken inside it:
             // the pump below re-encodes `last_pb`, and without this it could encode the previous
             // picture after this newer one (text jumping back and forth while scrolling).
             let mut guard = last_pb.lock().unwrap();
             let force = kf.swap(false, Ordering::SeqCst);
-            enc.encode(pb, proto::now_us(), force);
-            *guard = Some(Retained::new(pb));
+            enc.encode(&frame, proto::now_us(), force);
+            *guard = Some(frame);
             drop(guard);
             *last_encode.lock().unwrap() = Instant::now();
             refine.store(0, Ordering::SeqCst);
@@ -457,7 +384,7 @@ fn stream_session(
                     continue;
                 }
                 let force = want_kf && kf.swap(false, Ordering::SeqCst);
-                enc.encode(pb.0, proto::now_us(), force);
+                enc.encode(pb, proto::now_us(), force);
                 drop(guard);
                 last_refresh = Instant::now();
                 if !force {
@@ -548,7 +475,7 @@ fn stream_session(
 fn send_loop(
     sh: Arc<Shared>,
     id: u32,
-    rx: mpsc::Receiver<vt::EncodedFrame>,
+    rx: mpsc::Receiver<encoder::EncodedFrame>,
     h2c: ChaCha20Poly1305,
     fec_pct: u8,
     bitrate_kbps: Arc<AtomicU32>,

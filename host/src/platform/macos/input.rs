@@ -49,7 +49,7 @@ impl Injector {
             scroll_acc: (0.0, 0.0),
             pixel_acc: (0.0, 0.0),
             src: CGEventSource::new(CGEventSourceStateID::HIDSystemState).ok(),
-            double_click_ms: (crate::clipboard::double_click_interval() * 1000.0) as u128,
+            double_click_ms: (super::clipboard::double_click_interval() * 1000.0) as u128,
         }
     }
 

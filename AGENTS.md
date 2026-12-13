@@ -7,23 +7,33 @@ Personal/LAN tool, not a store app (no IAP/review/update baseline).
 - `proto/`: shared protocol. `crypto.rs` (hello v2 with mode + device id, HKDF, ChaCha20-Poly1305,
   sealed TCP framing), `pair.rs` (SPAKE2 6-digit code pairing -> per-device key), `msg.rs`
   (control messages, `RemoteInfo` = host Remote ID), `fec.rs` (frame -> 400..1180-byte shards set by Hello.shard, Reed-Solomon FEC, reassembly).
-- `host/` (`yansi-host`, macOS only): `capture.rs` ScreenCaptureKit NV12 -> `vt.rs` VideoToolbox
-  H.264 (ConstrainedHigh, low-latency rate control, no B-frames, IDR only on request) ->
-  `server.rs` handshake/pairing, packetise + seal + token-bucket pacing over UDP. `input.rs` injects
-  CGEvents. `state.rs` settings/devices/pairing/status (JSON in `~/Library/Application Support/Yansi`),
-  `ui.rs` eframe window + tray-icon menu, `login.rs` start-at-login LaunchAgent, `main.rs` CLI +
-  single-instance socket (`host.sock`: `show`, `pair`, `rstr`). `remote.rs` iroh endpoint
+- `host/` (`yansi-host`, macOS; Windows experimental): OS pieces live in `platform/` behind the
+  same names per OS (`platform/mod.rs` lists them), so `server.rs`/`ui.rs`/`main.rs` are shared.
+  macOS (`platform/macos/`): `capture.rs` ScreenCaptureKit NV12 (`Frame` = retained CVPixelBuffer)
+  -> `vt.rs` VideoToolbox H.264 (ConstrainedHigh, low-latency rate control, no B-frames, IDR only
+  on request); `input.rs` CGEvents; `clipboard.rs`; `login.rs` LaunchAgent; `ipc.rs` single-instance
+  socket (`host.sock`: `show`, `pair`, `rstr`); `sys.rs` paths, permissions, caffeinate, restart.
+  Windows (`platform/windows/`, untested on hardware): `capture.rs` DXGI Desktop Duplication ->
+  BGRA -> I420 (`platform/soft/yuv.rs`, BT.709 limited, drawn arrow cursor) -> `platform/soft/h264.rs`
+  openh264 (screen-content RT, IDR on request, frame skipping only without a QP cap = internet);
+  `input.rs` SendInput via `soft/keys.rs` (kVK -> scan codes, Cmd -> Ctrl, Control -> Win);
+  `clipboard.rs` arboard + clipboard sequence number; `login.rs` HKCU Run key; `ipc.rs` 127.0.0.1
+  random port + token in `host.port`; `sys.rs` `%APPDATA%\Yansi Host` (+ `host.log`),
+  SetThreadExecutionState, DPI awareness. `platform/soft/` also builds for `cargo test -p host -- platform::soft`.
+  `server.rs` handshake/pairing, packetise + seal + token-bucket pacing over UDP.
+  `state.rs` settings/devices/pairing/status (JSON in `~/Library/Application Support/Yansi`),
+  `ui.rs` eframe window + tray-icon menu, `main.rs` CLI. `remote.rs` iroh endpoint
   (key `remote_key` 0600, ALPN `proto::REMOTE_ALPN`): each QUIC conn is bridged to loopback
   (bi stream <-> TCP 127.0.0.1:port, datagrams <-> UDP), so `server.rs` sees a 127.0.0.1 peer;
-  `label_for(peer)` gives "internet (direct/relay)". Spawns `caffeinate -i -w <pid>` if keep_awake.
+  `label_for(peer)` gives "internet (direct/relay)". Keeps the system awake if keep_awake.
 - `clientcore/`: shared by desktop + Android. `net.rs` TCP control + UDP receive/FEC/loss ->
   keyframe request, pairing, `Conn.host_msgs` (host clipboard); `lib.rs` discovery.
   `Target{lan, remote_id, relay}`: LAN first (1.5 s if a remote id exists), then `remote.rs`
   bridge (local TCP listener + UDP socket over one iroh conn). Path-aware ABR thread in `net.rs`
   (relay cap 700 kbps, min 300, backs off on loss >3 % or RTT rise). Public n0 relays ~1 Mbit/s.
   Test env: `YANSI_NO_LAN=1`, `YANSI_RELAY_ONLY=1`, `YANSI_DEBUG=1`.
-- `host/clipboard.rs`: NSPasteboard text (change count polled every 300 ms, echo-guarded).
-  `input.rs` also types Unicode text (Msg::Text, used by the Android keyboard).
+- Host clipboard: text, change count polled every 300 ms, echo-guarded. `input.rs` also types
+  Unicode text (Msg::Text, used by the Android keyboard).
 - `client/` (`yansi`, Windows + macOS): `main.rs` winit app (launcher / streaming states) + openh264 decode thread;
   `ui.rs` egui launcher, pair dialog, settings, in-stream menu; `render.rs` wgpu 30 I420 -> RGB
   (BT.709 limited) + egui-wgpu overlay; `config.rs` client.json (saved Macs, settings), discovery;
@@ -73,6 +83,8 @@ Personal/LAN tool, not a store app (no IAP/review/update baseline).
 - Clipboard round trip: `cargo run -p clientcore --example cliptest` (needs `LC_ALL=en_US.UTF-8`
   for pbcopy/pbpaste).
 - Encoder check without network: `yansi-host dump out.h264 --seconds 5`.
+- Windows host (experimental): `scripts/build_windows_host.sh` -> `dist/windows/yansi-host.exe`
+  (fails on build errors, checks no MinGW DLLs). `release.sh` ships it as `yansi-host-<v>-windows-x64-installer.exe` (packaging/windows/yansi-host.nsi) + `.zip`; never name it `*-setup.exe` (client updater asset).
 
 ## Rules
 - Permissions (Screen Recording, Accessibility) belong to the signed app bundle; keep the

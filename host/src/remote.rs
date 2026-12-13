@@ -57,9 +57,7 @@ pub fn start(state: Arc<HostState>) {
     }
     if set.keep_awake {
         // Idle system sleep would drop the connection to the relays. The display may sleep.
-        let _ = std::process::Command::new("/usr/bin/caffeinate")
-            .args(["-i", "-w", &std::process::id().to_string()])
-            .spawn();
+        crate::platform::sys::keep_system_awake();
     }
     std::thread::spawn(move || {
         let rt = match tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build() {

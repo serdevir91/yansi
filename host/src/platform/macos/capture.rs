@@ -10,15 +10,65 @@ pub struct Capture {
     stream: SCStream,
 }
 
-pub struct DisplayInfo {
-    pub display_id: u32,
+/// CGDirectDisplayID.
+pub type DisplayId = u32;
+
+pub struct Display {
+    pub id: DisplayId,
+    /// Size in pixels.
+    pub width: u32,
+    pub height: u32,
 }
 
-pub fn pick_display(index: usize) -> Result<DisplayInfo> {
+fn display_of(id: DisplayId) -> Display {
+    let disp = core_graphics::display::CGDisplay::new(id);
+    Display { id, width: disp.pixels_wide() as u32, height: disp.pixels_high() as u32 }
+}
+
+/// Display number `index` (ScreenCaptureKit order), or an error if there is none.
+pub fn pick_display_strict(index: usize) -> Result<Display> {
     let content = SCShareableContent::get().map_err(|e| anyhow!("ScreenCaptureKit: {e:?} (Screen Recording permission?)"))?;
     let displays = content.displays();
     let d = displays.get(index).with_context(|| format!("display {index} not found ({} displays)", displays.len()))?;
-    Ok(DisplayInfo { display_id: d.display_id() })
+    Ok(display_of(d.display_id()))
+}
+
+/// Display number `index`, else the first one, else the main display.
+pub fn pick_display(index: usize) -> Display {
+    pick_display_strict(index)
+        .or_else(|_| pick_display_strict(0))
+        .unwrap_or_else(|_| display_of(core_graphics::display::CGDisplay::main().id))
+}
+
+/// Stream size for `scale` (even numbers; ScreenCaptureKit scales for us).
+pub fn stream_size(d: &Display, scale: f32) -> (u32, u32) {
+    let even = |v: f32| ((v.round() as u32) & !1).max(2);
+    (even(d.width as f32 * scale), even(d.height as f32 * scale))
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFRetain(p: *const c_void) -> *const c_void;
+    fn CFRelease(p: *const c_void);
+}
+
+/// One captured picture: a retained CVPixelBuffer (NV12). Dropping it releases the buffer.
+pub struct Frame(*mut c_void);
+unsafe impl Send for Frame {}
+impl Frame {
+    fn retain(p: *mut c_void) -> Self {
+        unsafe { CFRetain(p) };
+        Self(p)
+    }
+    /// The CVPixelBufferRef, valid while this Frame lives.
+    pub fn pixel_buffer(&self) -> *mut c_void {
+        self.0
+    }
+}
+impl Drop for Frame {
+    fn drop(&mut self) {
+        unsafe { CFRelease(self.0) };
+    }
 }
 
 /// Human-readable list of displays, in ScreenCaptureKit order (index = setting).
@@ -38,11 +88,11 @@ pub fn list_displays() -> Vec<String> {
 }
 
 impl Capture {
-    /// `on_frame(pixel_buffer)` runs on a ScreenCaptureKit dispatch queue for
-    /// every frame whose content changed. The pointer is borrowed for the call.
-    pub fn start<F>(display_id: u32, width: u32, height: u32, fps: u32, show_cursor: bool, on_frame: F) -> Result<Self>
+    /// `on_frame(frame)` runs on a ScreenCaptureKit dispatch queue for
+    /// every frame whose content changed.
+    pub fn start<F>(display_id: DisplayId, width: u32, height: u32, fps: u32, show_cursor: bool, on_frame: F) -> Result<Self>
     where
-        F: Fn(*mut c_void) + Send + Sync + 'static,
+        F: Fn(Frame) + Send + Sync + 'static,
     {
         let content = SCShareableContent::get().map_err(|e| anyhow!("ScreenCaptureKit: {e:?}"))?;
         let display = content
@@ -76,7 +126,7 @@ impl Capture {
                     }
                     let pb = sample.image_buffer_ptr_borrowed();
                     if !pb.is_null() {
-                        on_frame(pb);
+                        on_frame(Frame::retain(pb));
                     }
                 },
                 SCStreamOutputType::Screen,

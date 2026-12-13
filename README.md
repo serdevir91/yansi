@@ -90,7 +90,7 @@ your Mac**.
 
 ## Requirements
 
-- **Host:** a Mac with Apple Silicon, macOS 13 or newer.
+- **Host:** a Mac with Apple Silicon, macOS 13 or newer, or (experimental) a Windows 10/11 x64 PC.
 - **Client:** Windows 10/11 x64 with a DirectX 12 or Vulkan capable GPU, a Mac with
   Apple Silicon, or Android 8.0 or newer (arm64 or x86_64).
 - At home: both devices on the same network. Discovery uses a UDP broadcast on port 9300.
@@ -129,6 +129,26 @@ The window also holds every host setting: display, resolution, Mac cursor, packe
 LAN discovery, port and listen address, remote access, start at login, paired devices and
 the log.
 Closing the window keeps Yansi running in the menu bar.
+
+### 1b. Windows PC as host (experimental)
+
+To control a Windows PC instead of a Mac, download
+`yansi-host-<version>-windows-x64-installer.exe` from [Releases](../../releases) and run it
+(no admin rights; a portable `.zip` is there too). Yansi Host starts in the tray. Allow it on
+*Private networks* when the firewall asks. Pair from the tray icon or the window, the same way
+as on a Mac. The PC appears in the client lists like a Mac does.
+
+Limits of this first version:
+
+- Windows does not let a normal app control the lock screen, UAC prompts or apps running as
+  administrator. Unlock the PC before you connect.
+- The mouse pointer is drawn as a plain arrow; video is encoded in software (openh264), so
+  4K at high fps needs a fast CPU.
+- Keys: Cmd (or Ctrl with *Ctrl works as Cmd*) acts as Ctrl, Option as Alt, Control as the
+  Windows key.
+- Settings, paired devices and `host.log` are in `%APPDATA%\Yansi Host`.
+
+Not yet tested on many PCs: please open an issue with `host.log` if something fails.
 
 ### 2. Windows (client)
 
@@ -297,6 +317,8 @@ Then remove *Yansi Host* from Screen Recording and Accessibility in System Setti
 - Hardware H.264 decoding on Windows (Media Foundation / D3D11)
 - Audio streaming (ScreenCaptureKit audio + Opus)
 - Remote cursor shape
+- Windows host: hardware encoding (Media Foundation), real cursor shape, secure desktop
+- Linux host and client
 - Images and files in the clipboard
 - iOS client
 

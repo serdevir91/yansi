@@ -1,28 +1,27 @@
-//! Yansi host: low-latency Mac screen streaming + remote control.
-//! Runs as a menu-bar app with a settings window; `--headless` runs without UI.
+//! Yansi host: low-latency screen streaming + remote control (macOS; Windows experimental).
+//! Runs as a menu-bar / tray app with a settings window; `--headless` runs without UI.
+// Release builds on Windows are GUI apps (no console window); CLI commands attach to the
+// parent console instead (see platform::sys::attach_console).
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-mod capture;
-mod clipboard;
-mod input;
-mod login;
+mod platform;
 mod remote;
 mod server;
 mod state;
 mod ui;
-mod vt;
 
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
+use platform::{capture, encoder, ipc, sys};
 use state::{log, HostState};
-use std::io::{Read as _, Write as _};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 #[derive(Parser)]
-#[command(name = "yansi-host", version, about = "Yansi host: low-latency Mac screen streaming + remote control")]
+#[command(name = "yansi-host", version, about = "Yansi host: low-latency screen streaming + remote control")]
 struct Args {
     #[command(subcommand)]
     cmd: Option<Cmd>,
@@ -77,61 +76,37 @@ pub fn load_or_create_master_key(rotate: bool) -> Result<[u8; 32]> {
     Ok(key)
 }
 
-fn sock_path() -> PathBuf {
-    state::data_dir().join("host.sock")
-}
-
 /// If another copy runs, ask it to show its window and return true.
 fn already_running() -> bool {
-    if let Ok(mut s) = UnixStream::connect(sock_path()) {
-        let _ = s.write_all(b"show");
-        return true;
-    }
-    false
+    ipc::request(b"show", false).is_ok()
 }
 
 fn listen_for_show(state: Arc<HostState>) {
-    let p = sock_path();
-    let _ = std::fs::create_dir_all(p.parent().unwrap());
-    let _ = std::fs::remove_file(&p);
-    let Ok(l) = UnixListener::bind(&p) else { return };
-    std::thread::spawn(move || {
-        for mut c in l.incoming().flatten() {
-            let mut buf = [0u8; 4];
-            let _ = c.set_read_timeout(Some(Duration::from_secs(1)));
-            if c.read_exact(&mut buf).is_err() {
-                continue;
-            }
-            match &buf {
-                b"show" => {
-                    state.show_request.store(true, Ordering::SeqCst);
-                    state.notify();
-                }
-                b"rstr" => {
-                    log("restart requested");
-                    crate::restart();
-                }
-                b"pair" => {
-                    let code = state.start_pairing();
-                    let _ = c.write_all(code.as_bytes());
-                }
-                _ => {}
-            }
+    ipc::listen(move |cmd| match cmd {
+        b"show" => {
+            state.show_request.store(true, Ordering::SeqCst);
+            state.notify();
+            // Windows: a hidden eframe window gets no frames, so show it from here.
+            platform::ui::wake_window();
+            None
         }
+        b"rstr" => {
+            log("restart requested");
+            crate::restart();
+        }
+        b"pair" => Some(state.start_pairing()),
+        _ => None,
     });
 }
 
-/// Replace this process with a fresh copy (same PID, so launchd keeps tracking it).
+/// Start a fresh copy of the host and end this one.
 pub fn restart() -> ! {
-    use std::os::unix::process::CommandExt;
-    let _ = std::fs::remove_file(sock_path());
-    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("yansi-host"));
-    let err = std::process::Command::new(exe).exec();
-    eprintln!("restart failed: {err}");
-    std::process::exit(1);
+    sys::restart()
 }
 
 fn main() -> Result<()> {
+    sys::attach_console();
+    sys::init_process();
     let args = Args::parse();
     match &args.cmd {
         Some(Cmd::Key) => {
@@ -143,24 +118,18 @@ fn main() -> Result<()> {
             return Ok(());
         }
         Some(Cmd::Check) => {
-            let (screen, ax) = server::check_permissions(true);
+            let (screen, ax) = sys::check_permissions(true);
             println!("Screen Recording: {}", if screen { "granted" } else { "MISSING" });
             println!("Accessibility:    {}", if ax { "granted" } else { "MISSING" });
             return Ok(());
         }
         Some(Cmd::Pair) => {
-            let mut s = UnixStream::connect(sock_path())
-                .map_err(|_| anyhow::anyhow!("Yansi Host is not running"))?;
-            s.write_all(b"pair")?;
-            let mut code = String::new();
-            s.set_read_timeout(Some(Duration::from_secs(3)))?;
-            s.read_to_string(&mut code)?;
+            let code = ipc::request(b"pair", true).map_err(|_| anyhow::anyhow!("Yansi Host is not running"))?;
             println!("Pairing code: {} {} (valid for 2 minutes)", &code[..3.min(code.len())], &code[3.min(code.len())..]);
             return Ok(());
         }
         Some(Cmd::Restart) => {
-            let mut s = UnixStream::connect(sock_path()).map_err(|_| anyhow::anyhow!("Yansi Host is not running"))?;
-            s.write_all(b"rstr")?;
+            ipc::request(b"rstr", false).map_err(|_| anyhow::anyhow!("Yansi Host is not running"))?;
             return Ok(());
         }
         Some(Cmd::Show) => {
@@ -196,7 +165,7 @@ fn main() -> Result<()> {
     remote::start(state.clone());
 
     if args.headless {
-        let (screen, ax) = server::check_permissions(true);
+        let (screen, ax) = sys::check_permissions(true);
         if !screen || !ax {
             log("waiting for Screen Recording / Accessibility permission");
         }
@@ -205,28 +174,26 @@ fn main() -> Result<()> {
         }
     }
     // Fresh install: ask macOS once for what is missing (adds Yansi Host to both lists).
-    let (screen, ax) = server::check_permissions(false);
+    let (screen, ax) = sys::check_permissions(false);
     if !screen || !ax {
-        server::check_permissions(true);
+        sys::check_permissions(true);
     }
     ui::run(state, args.background)
 }
 
 fn dump(display: usize, scale: f32, path: &PathBuf, seconds: u64, kbps: u32, fps: u32) -> Result<()> {
-    let (screen, _) = server::check_permissions(true);
+    let (screen, _) = sys::check_permissions(true);
     if !screen {
         bail!("Screen Recording permission missing");
     }
-    let display_id = capture::pick_display(display)?.display_id;
-    let disp = core_graphics::display::CGDisplay::new(display_id);
-    let even = |v: f32| ((v.round() as u32) & !1).max(2);
-    let (w, h) = (even(disp.pixels_wide() as f32 * scale), even(disp.pixels_high() as f32 * scale));
+    let disp = capture::pick_display_strict(display)?;
+    let (w, h) = capture::stream_size(&disp, scale);
     let (tx, rx) = mpsc::channel();
-    let enc = Arc::new(vt::Encoder::new(w, h, fps, kbps * 1000, None, tx)?);
+    let enc = Arc::new(encoder::Encoder::new(w, h, fps, kbps * 1000, None, tx)?);
     let e2 = enc.clone();
     let first = Arc::new(AtomicBool::new(true));
-    let cap = capture::Capture::start(display_id, w, h, fps, true, move |pb| {
-        e2.encode(pb, proto::now_us(), first.swap(false, Ordering::SeqCst));
+    let cap = capture::Capture::start(disp.id, w, h, fps, true, move |frame| {
+        e2.encode(&frame, proto::now_us(), first.swap(false, Ordering::SeqCst));
     })?;
     let mut file = std::fs::File::create(path)?;
     let t0 = Instant::now();

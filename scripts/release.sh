@@ -4,6 +4,7 @@
 #   yansi-<v>-windows-x64.zip      client for Windows (portable)
 #   yansi-<v>-macos-arm64.tar.gz   client for macOS (Apple Silicon)
 #   yansi-host-<v>-macos-arm64.tar.gz  host binary + install scripts
+#   yansi-host-<v>-windows-x64-installer.exe / .zip  Windows host (experimental; never "-setup.exe", the client updater picks that)
 #   yansi-<v>-android.apk          Android app (needs android/keystore.properties)
 set -euo pipefail
 ROOT=${0:a:h:h}
@@ -23,6 +24,15 @@ cp dist/windows/yansi.exe $OUT/yansi-$V-windows-x64.exe
 # Installer (NSIS, brew install makensis; crashes with bad_alloc under the C locale).
 LC_ALL=en_US.UTF-8 LANG=en_US.UTF-8 makensis -V2 -DVERSION=$V -DSRC="$ROOT/$W" -DICON="$ROOT/assets/yansi.ico" \
   -DOUTFILE="$ROOT/$OUT/yansi-$V-windows-x64-setup.exe" packaging/windows/yansi.nsi
+
+# Windows host (experimental).
+./scripts/build_windows_host.sh
+WH=$OUT/yansi-host-$V-windows-x64; mkdir -p $WH
+cp dist/windows/yansi-host.exe $WH/
+cp packaging/README-host-windows.txt $WH/README.txt
+(cd $OUT && zip -q -r yansi-host-$V-windows-x64.zip yansi-host-$V-windows-x64)
+LC_ALL=en_US.UTF-8 LANG=en_US.UTF-8 makensis -V2 -DVERSION=$V -DSRC="$ROOT/$WH" -DICON="$ROOT/assets/yansi.ico" \
+  -DOUTFILE="$ROOT/$OUT/yansi-host-$V-windows-x64-installer.exe" packaging/windows/yansi-host.nsi
 
 M=$OUT/yansi-$V-macos-arm64; mkdir -p $M
 cp target/release/yansi $M/ && strip -S $M/yansi

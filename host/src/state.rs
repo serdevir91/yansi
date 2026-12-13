@@ -11,22 +11,10 @@ use std::time::{Duration, Instant};
 pub const PAIR_WINDOW: Duration = Duration::from_secs(120);
 pub const PAIR_MAX_FAILURES: u32 = 3;
 
-pub fn data_dir() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    PathBuf::from(home).join("Library/Application Support/Yansi")
-}
+pub use crate::platform::sys::{computer_name, data_dir, write_private};
 
 pub fn master_key_path() -> PathBuf {
     data_dir().join("key")
-}
-
-pub fn write_private(path: &PathBuf, data: &[u8]) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::create_dir_all(path.parent().unwrap())?;
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, data)?;
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-    std::fs::rename(tmp, path)
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
@@ -141,6 +129,8 @@ pub struct HostState {
 
 static STATE: OnceLock<Arc<HostState>> = OnceLock::new();
 
+/// The shared state from code without a handle to it (macOS reopen handler).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn global() -> Option<Arc<HostState>> {
     STATE.get().cloned()
 }
@@ -153,7 +143,7 @@ pub fn now_secs() -> u64 {
 pub fn log(msg: impl AsRef<str>) {
     let s = proto::now_us() / 1_000_000;
     let line = format!("[{:02}:{:02}:{:02}Z] {}", (s / 3600) % 24, (s / 60) % 60, s % 60, msg.as_ref());
-    eprintln!("{line}");
+    crate::platform::sys::log_line(&line);
     if let Some(st) = STATE.get() {
         let mut l = st.log.lock().unwrap();
         l.push_back(line);
@@ -165,15 +155,6 @@ pub fn log(msg: impl AsRef<str>) {
     }
 }
 
-pub fn computer_name() -> String {
-    std::process::Command::new("/usr/sbin/scutil")
-        .args(["--get", "ComputerName"])
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "Mac".into())
-}
 
 impl HostState {
     pub fn load() -> Arc<Self> {

@@ -248,8 +248,9 @@ impl Encoder {
         }
     }
 
-    /// `pixel_buffer` is a borrowed CVPixelBufferRef; VideoToolbox retains it.
-    pub fn encode(&self, pixel_buffer: *mut c_void, capture_us: u64, keyframe: bool) {
+    /// VideoToolbox retains the frame's pixel buffer for as long as it needs it.
+    pub fn encode(&self, frame: &super::capture::Frame, capture_us: u64, keyframe: bool) {
+        let pixel_buffer = frame.pixel_buffer();
         let _g = self.lock.lock().unwrap();
         let props = if keyframe { self.force_kf.as_concrete_TypeRef() as CFDictionaryRef } else { ptr::null() };
         let st = unsafe {

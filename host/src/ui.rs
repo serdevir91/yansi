@@ -1,7 +1,8 @@
 //! Settings window + menu-bar icon.
 
 use crate::state::{log, now_secs, HostState, Settings};
-use crate::{capture, login, server};
+use crate::platform::{self, capture, login, sys};
+use crate::platform::sys::MACHINE;
 use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke, Vec2};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -11,17 +12,17 @@ use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
 
 pub fn run(state: Arc<HostState>, background: bool) -> anyhow::Result<()> {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Yansi Host")
+        .with_inner_size([560.0, 760.0])
+        .with_min_inner_size([460.0, 420.0])
+        .with_visible(!background);
+    if let Some(icon) = platform::ui::window_icon() {
+        viewport = viewport.with_icon(Arc::new(icon));
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Yansi Host")
-            .with_inner_size([560.0, 760.0])
-            .with_min_inner_size([460.0, 420.0])
-            .with_visible(!background),
-        event_loop_builder: Some(Box::new(|b| {
-            use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
-            // Menu-bar app: no Dock icon.
-            b.with_activation_policy(ActivationPolicy::Accessory);
-        })),
+        viewport,
+        event_loop_builder: Some(Box::new(platform::ui::configure_event_loop)),
         ..Default::default()
     };
     eframe::run_native(
@@ -79,13 +80,14 @@ fn lan_ips() -> Vec<String> {
         .collect()
 }
 
-/// 44x44 template image: a small monitor with a stand.
+/// 44x44 image: a small monitor with a stand (macOS: template, tinted by the system).
 fn tray_icon_image() -> Icon {
     let (w, h) = (44u32, 44u32);
     let mut px = vec![0u8; (w * h * 4) as usize];
     let mut set = |x: u32, y: u32, a: u8| {
         let i = ((y * w + x) * 4) as usize;
-        px[i..i + 4].copy_from_slice(&[0, 0, 0, a]);
+        let [r, g, b] = platform::ui::TRAY_RGB;
+        px[i..i + 4].copy_from_slice(&[r, g, b, a]);
     };
     for y in 0..h {
         for x in 0..w {
@@ -279,11 +281,6 @@ fn ago(secs: u64) -> String {
     }
 }
 
-fn open_settings_pane(anchor: &str) {
-    let url = format!("x-apple.systempreferences:com.apple.preference.security?{anchor}");
-    let _ = std::process::Command::new("/usr/bin/open").arg(url).spawn();
-}
-
 impl HostApp {
     fn new(cc: &eframe::CreationContext<'_>, state: Arc<HostState>, visible: bool) -> Self {
         setup_style(&cc.egui_ctx);
@@ -292,20 +289,26 @@ impl HostApp {
             *state.repaint.lock().unwrap() = Some(Box::new(move || ctx.request_repaint()));
         }
         let (tx, menu_rx) = std::sync::mpsc::channel();
+        let tray = Self::make_tray();
         {
             let ctx = cc.egui_ctx.clone();
             let tx = std::sync::Mutex::new(tx);
-            MenuEvent::set_event_handler(Some(Arc::new(move |e| {
+            let ids = tray.as_ref().map(|t| (t.open.id().clone(), t.pair.id().clone(), t.quit.id().clone()));
+            MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| {
+                // Windows: act here too, the hidden window may not run `logic` (no-op on macOS).
+                if let Some((open, pair, quit)) = &ids {
+                    platform::ui::on_menu_event(e.id == *open || e.id == *pair, e.id == *quit);
+                }
                 let _ = tx.lock().unwrap().send(e);
                 ctx.request_repaint();
             })));
         }
-        let tray = Self::make_tray();
-        install_reopen_handler();
+        platform::ui::install_reopen_handler();
+        platform::ui::remember_window(cc);
         let set = state.settings.lock().unwrap().clone();
         Self {
             displays: capture::list_displays(),
-            perms: server::check_permissions(false),
+            perms: sys::check_permissions(false),
             perms_checked: Instant::now(),
             ips: lan_ips(),
             port_text: set.port.to_string(),
@@ -336,9 +339,9 @@ impl HostApp {
         let _ = menu.append(&pair);
         let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&quit);
-        match TrayIconBuilder::new()
+        let builder = platform::ui::with_tray_icon(TrayIconBuilder::new(), tray_icon_image());
+        match builder
             .with_menu(Box::new(menu))
-            .with_icon_templated(tray_icon_image())
             .with_tooltip("Yansi Host")
             .build()
         {
@@ -357,7 +360,7 @@ impl HostApp {
         self.login_on = login::enabled();
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-        activate_app();
+        platform::ui::activate_app();
     }
 
     fn status_line(&self) -> (String, Color32) {
@@ -423,7 +426,7 @@ impl eframe::App for HostApp {
                 }
                 Action::Quit => {
                     log("quit from menu");
-                    let _ = std::fs::remove_file(crate::state::data_dir().join("host.sock"));
+                    platform::ipc::cleanup();
                     std::process::exit(0);
                 }
             }
@@ -439,7 +442,7 @@ impl eframe::App for HostApp {
         }
 
         if self.visible && self.perms_checked.elapsed() > Duration::from_secs(2) {
-            self.perms = server::check_permissions(false);
+            self.perms = sys::check_permissions(false);
             self.perms_checked = Instant::now();
         }
 
@@ -467,15 +470,20 @@ impl eframe::App for HostApp {
                     self.notice(ui);
                     // Missing permissions block everything else, so show them first.
                     let perms_ok = self.perms.0 && self.perms.1;
-                    if !perms_ok {
+                    if sys::NEEDS_PERMISSIONS && !perms_ok {
                         self.permissions_card(ui);
                     }
                     self.session_card(ui);
                     self.pairing_card(ui);
                     self.remote_card(ui, &ctx);
                     self.devices_card(ui);
-                    if perms_ok {
+                    if sys::NEEDS_PERMISSIONS && perms_ok {
                         self.permissions_card(ui);
+                    }
+                    if let Some(text) = platform::ui::FIREWALL_NOTE {
+                        card(ui, "Firewall", None, |ui| {
+                            ui.label(note(text));
+                        });
                     }
                     self.stream_card(ui);
                     self.network_card(ui);
@@ -531,7 +539,7 @@ impl HostApp {
         let chip = if waiting { Some(("Waiting for code", ACCENT_HI)) } else { None };
         card(ui, "Pair a device", chip, |ui| match (active, remaining) {
             (Some(code), Some(rem)) => {
-                ui.label("On the other computer, open Yansi, choose this Mac and type:");
+                ui.label(format!("On the other computer, open Yansi, choose this {MACHINE} and type:"));
                 ui.add_space(6.0);
                 ui.vertical_centered(|ui| {
                     egui::Frame::new()
@@ -552,7 +560,7 @@ impl HostApp {
                 });
             }
             _ => {
-                ui.label(note("Connect a Windows PC, an Android device or another Mac with a 6-digit code. No keys to copy."));
+                ui.label(note(platform::ui::PAIR_NOTE));
                 ui.add_space(2.0);
                 if ui.add(primary("Pair new device")).clicked() {
                     self.state.start_pairing();
@@ -617,10 +625,10 @@ impl HostApp {
             ("Connecting", WARN)
         };
         card(ui, "Remote access", Some((label, color)), |ui| {
-            ui.label(note(
-                "Connect from anywhere: paired devices reach this Mac over the internet. \
-                 Direct connection when possible, otherwise through a relay.",
-            ));
+            ui.label(note(format!(
+                "Connect from anywhere: paired devices reach this {MACHINE} over the internet. \
+                 Direct connection when possible, otherwise through a relay."
+            )));
             if running {
                 if let Some(id) = &r.id {
                     ui.add_space(2.0);
@@ -660,7 +668,7 @@ impl HostApp {
             ui.checkbox(&mut s.remote_access, "Allow connections from outside this network");
             ui.add_enabled(
                 s.remote_access,
-                egui::Checkbox::new(&mut s.keep_awake, "Keep this Mac awake (display can still sleep)"),
+                egui::Checkbox::new(&mut s.keep_awake, format!("Keep this {MACHINE} awake (display can still sleep)")),
             );
             egui::CollapsingHeader::new(RichText::new("Advanced: own relay URL").color(DIM))
                 .id_salt("relay")
@@ -739,7 +747,7 @@ impl HostApp {
                             pill(ui, "Allowed", OK);
                         } else {
                             if ui.add(primary("Open Settings")).clicked() {
-                                open_settings_pane(anchor);
+                                platform::ui::open_settings_pane(anchor);
                             }
                             pill(ui, "Missing", BAD);
                         }
@@ -753,7 +761,7 @@ impl HostApp {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     if ui.button("Ask again").clicked() {
-                        self.perms = server::check_permissions(true);
+                        self.perms = sys::check_permissions(true);
                     }
                     if ui.button("Restart Yansi Host").clicked() {
                         crate::restart();
@@ -788,8 +796,8 @@ impl HostApp {
                 ui.checkbox(&mut s.clipboard, "Share copied text with the connected device");
                 ui.end_row();
 
-                ui.label(RichText::new("Mac cursor").color(DIM));
-                ui.checkbox(&mut s.show_cursor, "Draw the Mac cursor into the picture");
+                ui.label(RichText::new(format!("{MACHINE} cursor")).color(DIM));
+                ui.checkbox(&mut s.show_cursor, format!("Draw the {MACHINE} cursor into the picture"));
                 ui.end_row();
 
                 ui.label(RichText::new("Packet pacing").color(DIM));
@@ -818,7 +826,7 @@ impl HostApp {
         let mut s = self.state.settings.lock().unwrap().clone();
         let before = s.clone();
         card(ui, "Local network", None, |ui| {
-            ui.checkbox(&mut s.discovery, "Let computers on this network find this Mac");
+            ui.checkbox(&mut s.discovery, format!("Let computers on this network find this {MACHINE}"));
             ui.add_space(2.0);
             egui::Grid::new("net").num_columns(2).spacing([18.0, 12.0]).show(ui, |ui| {
                 ui.label(RichText::new("Port").color(DIM));
@@ -880,14 +888,14 @@ impl HostApp {
                     self.login_on = login::enabled();
                 }
             }
-            ui.label(note("Closing this window keeps Yansi running in the menu bar."));
+            ui.label(note(platform::ui::TRAY_CLOSE_NOTE));
             ui.add_space(2.0);
             ui.horizontal(|ui| {
                 if ui.button("Restart").clicked() {
                     crate::restart();
                 }
                 if ui.add(danger("Quit Yansi Host")).clicked() {
-                    let _ = std::fs::remove_file(crate::state::data_dir().join("host.sock"));
+                    platform::ipc::cleanup();
                     std::process::exit(0);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -976,59 +984,5 @@ impl HostApp {
                 }
             });
         });
-    }
-}
-
-/// Bring this menu-bar (accessory) app to the front so its window is not hidden behind others.
-fn activate_app() {
-    use std::ffi::c_void;
-    #[link(name = "objc")]
-    unsafe extern "C" {
-        fn objc_getClass(name: *const std::ffi::c_char) -> *mut c_void;
-        fn sel_registerName(name: *const std::ffi::c_char) -> *mut c_void;
-        fn objc_msgSend();
-    }
-    unsafe {
-        let send: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void = std::mem::transmute(objc_msgSend as *const c_void);
-        let send_bool: extern "C" fn(*mut c_void, *mut c_void, bool) = std::mem::transmute(objc_msgSend as *const c_void);
-        let app = send(objc_getClass(c"NSApplication".as_ptr()), sel_registerName(c"sharedApplication".as_ptr()));
-        if !app.is_null() {
-            send_bool(app, sel_registerName(c"activateIgnoringOtherApps:".as_ptr()), true);
-        }
-    }
-}
-
-/// Finder double-click / `open` on the running app: show the window.
-/// winit's app delegate has no reopen handler, so we add one at runtime.
-fn install_reopen_handler() {
-    use std::ffi::{c_char, c_void};
-    #[link(name = "objc")]
-    unsafe extern "C" {
-        fn objc_getClass(name: *const c_char) -> *mut c_void;
-        fn sel_registerName(name: *const c_char) -> *mut c_void;
-        fn object_getClass(obj: *mut c_void) -> *mut c_void;
-        fn class_addMethod(cls: *mut c_void, sel: *mut c_void, imp: *const c_void, types: *const c_char) -> bool;
-        fn objc_msgSend();
-    }
-    extern "C" fn reopen(_this: *mut c_void, _cmd: *mut c_void, _app: *mut c_void, _visible: bool) -> bool {
-        if let Some(st) = crate::state::global() {
-            st.show_request.store(true, Ordering::SeqCst);
-            st.notify();
-        }
-        true
-    }
-    unsafe {
-        let send: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void = std::mem::transmute(objc_msgSend as *const c_void);
-        let app = send(objc_getClass(c"NSApplication".as_ptr()), sel_registerName(c"sharedApplication".as_ptr()));
-        if app.is_null() {
-            return;
-        }
-        let delegate = send(app, sel_registerName(c"delegate".as_ptr()));
-        if delegate.is_null() {
-            return;
-        }
-        let cls = object_getClass(delegate);
-        let sel = sel_registerName(c"applicationShouldHandleReopen:hasVisibleWindows:".as_ptr());
-        class_addMethod(cls, sel, reopen as *const c_void, c"c@:@c".as_ptr());
     }
 }
