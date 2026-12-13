@@ -15,7 +15,7 @@ RUSTFLAGS="--remap-path-prefix=$HOME=~" cargo build --release -p host -p client 
 
 W=$OUT/yansi-$V-windows-x64; mkdir -p $W
 cp dist/windows/yansi.exe $W/
-cp packaging/yansi.cfg.example $W/yansi.cfg.example
+cp packaging/yansi.cfg.example $W/yansi.cfg
 cp packaging/README-windows.txt $W/README.txt
 (cd $OUT && zip -q -r yansi-$V-windows-x64.zip yansi-$V-windows-x64)
 

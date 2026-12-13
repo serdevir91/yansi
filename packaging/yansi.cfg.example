@@ -1,11 +1,12 @@
-# Yansi client settings. Rename this file to yansi.cfg and keep it next to the program.
+# Yansi client settings. Keep this file next to the program.
+# Leave host and key empty: on first start Yansi finds your Mac and asks for the key.
 # Command-line arguments override these values.
 
 # Mac's address on your network (System Settings > Wi-Fi/Ethernet > Details > IP address)
-host=192.168.1.20
+host=
 
 # Pairing key from the Mac: "~/Applications/Yansi Host.app/Contents/MacOS/yansi-host" key
-key=PASTE_THE_64_CHARACTER_KEY_HERE
+key=
 
 # Video bitrate in Mbit/s (20-80 is typical on 5 GHz Wi-Fi)
 bitrate=50

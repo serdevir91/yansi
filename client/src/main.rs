@@ -4,13 +4,13 @@
 mod keymap;
 mod net;
 mod render;
+mod setup;
 
 use anyhow::{Context, Result};
 use clap::Parser;
 use net::{Conn, Options, Stats};
 use proto::msg::{Msg, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT};
 use render::{Renderer, YuvFrame};
-use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
@@ -60,8 +60,15 @@ struct Args {
 
 /// Settings from `yansi.cfg` (key=value lines) next to the executable.
 fn apply_config_file(a: &mut Args) {
-    let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from)) else { return };
-    let Ok(text) = std::fs::read_to_string(dir.join("yansi.cfg")) else { return };
+    let dir = setup::exe_dir();
+    for name in setup::CONFIG_NAMES {
+        if let Ok(text) = std::fs::read_to_string(dir.join(name)) {
+            apply_config_text(a, &text);
+        }
+    }
+}
+
+fn apply_config_text(a: &mut Args, text: &str) {
     for line in text.lines() {
         let line = line.trim();
         if line.starts_with('#') {
@@ -69,6 +76,9 @@ fn apply_config_file(a: &mut Args) {
         }
         let Some((k, v)) = line.split_once('=') else { continue };
         let v = v.trim().to_string();
+        if v.is_empty() || v.contains("PASTE") {
+            continue; // untouched template value
+        }
         match k.trim() {
             "host" if a.host.is_none() => a.host = Some(v),
             "key" if a.key.is_none() => a.key = Some(v),
@@ -349,8 +359,14 @@ fn spawn_decoder(conn_frames: std::sync::mpsc::Receiver<proto::fec::Frame>, ctrl
 fn run() -> Result<()> {
     let mut args = Args::parse();
     apply_config_file(&mut args);
-    let host = args.host.clone().context("no host given (argument or host= in yansi.cfg)")?;
-    let key = proto::parse_key(args.key.as_deref().context("no key given (--key, YANSI_KEY or key= in yansi.cfg)")?)?;
+    let key_ok = args.key.as_deref().is_some_and(|k| proto::parse_key(k).is_ok());
+    if args.host.is_none() || !key_ok {
+        let (h, k) = setup::run(args.host.clone(), args.key.clone())?;
+        args.host = Some(h);
+        args.key = Some(k);
+    }
+    let host = args.host.clone().context("no host")?;
+    let key = proto::parse_key(args.key.as_deref().context("no key")?)?;
     let opts = Options {
         bitrate_kbps: args.bitrate.unwrap_or(40) * 1000,
         fps: args.fps.unwrap_or(60),

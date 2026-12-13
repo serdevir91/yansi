@@ -9,6 +9,11 @@ use std::time::Instant;
 
 pub const KIND_VIDEO: u8 = 1;
 pub const KIND_PUNCH: u8 = 2;
+/// LAN discovery request (client broadcast) and answer (host). The request is padded to
+/// DISCOVER_LEN so an answer is never larger than the question (no amplification).
+pub const KIND_DISCOVER: u8 = 3;
+pub const KIND_ANNOUNCE: u8 = 4;
+pub const DISCOVER_LEN: usize = 96;
 pub const CLEAR_HDR: usize = 9;
 /// Shard payload bytes. Keeps datagrams <= 1227 bytes (fits Tailscale's 1280 MTU).
 pub const SHARD: usize = 1180;

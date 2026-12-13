@@ -62,7 +62,7 @@ your Mac**.
 - **Host:** a Mac with Apple Silicon, macOS 13 or newer.
 - **Client:** Windows 10/11 x64 with a DirectX 12 or Vulkan capable GPU, or a Mac with
   Apple Silicon.
-- Both devices on the same network. 5 GHz or 6 GHz Wi-Fi, or Ethernet on the Mac, is
+- Both devices on the same network. Discovery uses a UDP broadcast on port 9300. 5 GHz or 6 GHz Wi-Fi, or Ethernet on the Mac, is
   recommended.
 
 ## Install
@@ -106,10 +106,11 @@ DHCP reservation on your router keeps this address from changing.
 ### 2. Windows (client)
 
 1. Download `yansi-<version>-windows-x64.zip` from [Releases](../../releases) and extract it.
-2. Rename `yansi.cfg.example` to `yansi.cfg`, then fill in `host=` (the Mac's IP address) and
-   `key=` (the pairing key).
-3. Double-click `yansi.exe`. SmartScreen warns about unsigned programs: choose
+2. Double-click `yansi.exe`. SmartScreen warns about unsigned programs: choose
    *More info > Run anyway*. If the firewall asks, allow *Private networks*.
+3. On first start a setup window lists the Macs running Yansi Host on your network
+   (or asks for the IP address) and asks for the pairing key. Paste it with a right-click.
+   Both are saved to `yansi.cfg` next to the program; edit that file later to change settings.
 
 You can also pass settings on the command line instead of using `yansi.cfg`:
 

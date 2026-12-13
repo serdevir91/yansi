@@ -8,7 +8,7 @@ use anyhow::{bail, Context, Result};
 use chacha20poly1305::ChaCha20Poly1305;
 use clap::{Parser, Subcommand};
 use proto::crypto::{self, SealedReader, SealedWriter, SessionKeys, CH_UDP};
-use proto::fec::{self, RsCache, CLEAR_HDR, KIND_PUNCH, KIND_VIDEO};
+use proto::fec::{self, RsCache, CLEAR_HDR, DISCOVER_LEN, KIND_ANNOUNCE, KIND_DISCOVER, KIND_PUNCH, KIND_VIDEO};
 use proto::msg::Msg;
 use std::ffi::c_void;
 use std::io::Write as _;
@@ -249,10 +249,37 @@ unsafe extern "C" {
     fn setsockopt(fd: i32, level: i32, name: i32, value: *const c_void, len: u32) -> i32;
 }
 
+fn computer_name() -> String {
+    std::process::Command::new("/usr/sbin/scutil")
+        .args(["--get", "ComputerName"])
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Mac".into())
+}
+
 fn udp_rx(sh: Arc<Shared>) {
     let mut buf = [0u8; 2048];
+    let mut name = computer_name().into_bytes();
+    name.truncate(DISCOVER_LEN - 5);
+    let mut announce = vec![KIND_ANNOUNCE];
+    announce.extend_from_slice(proto::MAGIC);
+    announce.extend_from_slice(&name);
+    let mut window = (Instant::now(), 0u32);
     loop {
         let Ok((n, src)) = sh.udp.recv_from(&mut buf) else { continue };
+        if n >= DISCOVER_LEN && buf[0] == KIND_DISCOVER && &buf[1..5] == proto::MAGIC {
+            // At most 20 answers per second.
+            if window.0.elapsed() > Duration::from_secs(1) {
+                window = (Instant::now(), 0);
+            }
+            window.1 += 1;
+            if window.1 <= 20 {
+                let _ = sh.udp.send_to(&announce, src);
+            }
+            continue;
+        }
         if n < CLEAR_HDR + crypto::TAG_LEN || buf[0] != KIND_PUNCH {
             continue;
         }
