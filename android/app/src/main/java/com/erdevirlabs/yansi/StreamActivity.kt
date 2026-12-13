@@ -15,6 +15,7 @@ import android.os.Handler
 import android.os.Looper
 import android.text.InputType
 import android.util.TypedValue
+import android.view.Choreographer
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.InputDevice
@@ -23,6 +24,7 @@ import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
+import android.view.VelocityTracker
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
@@ -58,6 +60,10 @@ class StreamActivity : Activity() {
     private lateinit var statsView: TextView
     private lateinit var modeButton: TextView
     private var keyboardShown = false
+    private lateinit var connecting: LinearLayout
+    private var ticks = 0
+    private var relayWarned = false
+    private var pathLabel = ""
     private var imeSeen = false
     private var showStats = false
     private val latched = LinkedHashSet<Int>()
@@ -78,6 +84,7 @@ class StreamActivity : Activity() {
         val key = intent.getStringExtra("key") ?: return finish()
         val dev = intent.getStringExtra("deviceId") ?: return finish()
         hostName = intent.getStringExtra("name") ?: addr
+        val remoteId = intent.getStringExtra("remoteId") ?: ""
 
         root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
         video = VideoLayer(this)
@@ -93,6 +100,20 @@ class StreamActivity : Activity() {
             setPadding(dp(8f).toInt(), dp(4f).toInt(), dp(8f).toInt(), dp(4f).toInt()); visibility = View.GONE
         }
         root.addView(statsView, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START))
+        connecting = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
+            setBackgroundColor(0xFF0F1115.toInt())
+            addView(android.widget.ProgressBar(this@StreamActivity).apply { isIndeterminate = true })
+            addView(TextView(this@StreamActivity).apply {
+                text = "Connecting to $hostName"; setTextColor(Color.WHITE); textSize = 18f; gravity = Gravity.CENTER
+                setPadding(0, dp(16f).toInt(), 0, dp(4f).toInt())
+            })
+            addView(TextView(this@StreamActivity).apply {
+                text = if (remoteId.isNotEmpty()) "Trying this network first, then the internet" else "On this network"
+                setTextColor(0xFF98A0AE.toInt()); textSize = 13f; gravity = Gravity.CENTER
+            })
+        }
+        root.addView(connecting, FrameLayout.LayoutParams(-1, -1))
         setContentView(root)
         goImmersive()
         root.setOnApplyWindowInsetsListener { v, insets ->
@@ -114,7 +135,7 @@ class StreamActivity : Activity() {
         })
 
         Thread {
-            val h = Native.connect(addr, key, dev, store.bitrateMbps * 1000, store.fps, store.fec)
+            val h = Native.connect(addr, remoteId, store.relayUrl, key, dev, store.bitrateMbps * 1000, store.remoteMbps * 1000, store.fps, store.fec)
             ui.post {
                 if (h == 0L) {
                     Toast.makeText(this, "Could not connect: " + Native.lastError(), Toast.LENGTH_LONG).show()
@@ -123,6 +144,7 @@ class StreamActivity : Activity() {
                     Native.close(h)
                 } else {
                     handle = h
+                    root.removeView(connecting)
                     video.setHostSize(Native.width(h), Native.height(h))
                     maybeStart()
                     showToolbar()
@@ -206,6 +228,21 @@ class StreamActivity : Activity() {
                     }
                 }
             }
+            ticks++
+            if (ticks % 2 == 0) {
+                val s = JSONObject(Native.stats(h))
+                pathLabel = s.optString("pathLabel")
+                if (s.optInt("path") == 2 && !relayWarned) {
+                    relayWarned = true
+                    toast("Slow relay connection: a direct connection was not possible")
+                }
+                // Remember the Mac's remote id so it can be reached from anywhere later.
+                val rid = s.optString("remoteId")
+                if (rid.isNotEmpty()) {
+                    val hosts = store.hosts()
+                    hosts.find { it.name == hostName && it.remoteId != rid }?.let { it.remoteId = rid; store.saveHosts(hosts) }
+                }
+            }
             if (showStats) {
                 val s = JSONObject(Native.stats(h))
                 val rx = s.optLong("rxBytes")
@@ -215,9 +252,9 @@ class StreamActivity : Activity() {
                 val n = (frames - lastFrames).coerceAtLeast(0)
                 val decMs = if (n > 0) (dec - lastDec) / 1000.0 / n else 0.0
                 statsView.text = String.format(
-                    "%dx%d  %d fps  %.1f Mbit/s  ping %.1f ms  decode %.1f ms  lost %d",
+                    "%dx%d  %d fps  %.1f Mbit/s  ping %.1f ms  decode %.1f ms  lost %d  %s",
                     Native.width(h), Native.height(h), n * 2, (rx - lastRx) * 8 / 0.5 / 1e6,
-                    s.optLong("rttUs") / 1000.0, decMs, s.optLong("lost"))
+                    s.optLong("rttUs") / 1000.0, decMs, s.optLong("lost"), s.optString("pathLabel"))
                 lastRx = rx; lastFrames = frames; lastDec = dec
             }
             ui.postDelayed(this, 500)
@@ -236,24 +273,27 @@ class StreamActivity : Activity() {
     }
 
     // ---- toolbar ----
-    private fun pill(text: String, onClick: () -> Unit): TextView = TextView(this).apply {
+    private fun pill(text: String, tint: Int = 0x2EFFFFFF, onClick: () -> Unit): TextView = TextView(this).apply {
         this.text = text
         setTextColor(Color.WHITE)
-        textSize = 15f
+        textSize = 14.5f
+        typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
         gravity = Gravity.CENTER
-        setPadding(dp(14f).toInt(), dp(9f).toInt(), dp(14f).toInt(), dp(9f).toInt())
-        background = GradientDrawable().apply { cornerRadius = dp(18f); setColor(0x334C8DFF) }
-        setOnClickListener { onClick(); showToolbar() }
-        layoutParams = LinearLayout.LayoutParams(-2, -2).apply { setMargins(dp(4f).toInt(), 0, dp(4f).toInt(), 0) }
+        minWidth = dp(44f).toInt()
+        setPadding(dp(14f).toInt(), dp(10f).toInt(), dp(14f).toInt(), dp(10f).toInt())
+        background = GradientDrawable().apply { cornerRadius = dp(20f); setColor(tint) }
+        setOnClickListener { performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP); onClick(); showToolbar() }
+        layoutParams = LinearLayout.LayoutParams(-2, -2).apply { setMargins(dp(3f).toInt(), 0, dp(3f).toInt(), 0) }
     }
 
     private fun buildToolbar() {
         toolbar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(dp(8f).toInt(), dp(6f).toInt(), dp(8f).toInt(), dp(6f).toInt())
-            background = GradientDrawable().apply { cornerRadius = dp(24f); setColor(0xE61F2229.toInt()) }
+            background = GradientDrawable().apply { cornerRadius = dp(28f); setColor(0xEE16181E.toInt()); setStroke(dp(1f).toInt(), 0x22FFFFFF) }
+            elevation = dp(6f)
         }
-        toolbar.addView(pill("⌨  Keyboard") { toggleKeyboard() })
+        toolbar.addView(pill("Keyboard", 0xFF4C8DFF.toInt()) { toggleKeyboard() })
         toolbar.addView(pill("Copy") { combo(Keys.CMD, 0x08); toast("Copied on the Mac") })
         toolbar.addView(pill("Paste") { pushPhoneClipboard(); ui.postDelayed({ combo(Keys.CMD, 0x09) }, 150) })
         modeButton = pill(if (store.trackpad) "Trackpad" else "Touch") {
@@ -265,16 +305,16 @@ class StreamActivity : Activity() {
         toolbar.addView(modeButton)
         toolbar.addView(pill("Fit") { video.resetZoom() })
         toolbar.addView(pill("Stats") { showStats = !showStats; statsView.visibility = if (showStats) View.VISIBLE else View.GONE })
-        toolbar.addView(pill("✕") { disconnect() })
+        toolbar.addView(pill("Disconnect", 0x66FF5C5C) { disconnect() })
         val scroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(toolbar) }
         root.addView(scroll, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { topMargin = dp(10f).toInt() })
         toolbar.tag = scroll
         handleBar = TextView(this).apply {
             text = "• • •"
-            setTextColor(0xCCFFFFFF.toInt())
+            setTextColor(0xDDFFFFFF.toInt())
             gravity = Gravity.CENTER
-            background = GradientDrawable().apply { cornerRadius = dp(12f); setColor(0x88000000.toInt()) }
-            setPadding(dp(18f).toInt(), dp(2f).toInt(), dp(18f).toInt(), dp(4f).toInt())
+            background = GradientDrawable().apply { cornerRadii = floatArrayOf(0f, 0f, 0f, 0f, dp(14f), dp(14f), dp(14f), dp(14f)); setColor(0x99000000.toInt()) }
+            setPadding(dp(26f).toInt(), dp(4f).toInt(), dp(26f).toInt(), dp(6f).toInt())
             setOnClickListener { showToolbar() }
         }
         root.addView(handleBar, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL))
@@ -301,14 +341,14 @@ class StreamActivity : Activity() {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(dp(4f).toInt(), dp(4f).toInt(), dp(4f).toInt(), dp(4f).toInt())
-            setBackgroundColor(0xF01F2229.toInt())
+            setBackgroundColor(0xF216181E.toInt())
         }
         fun key(label: String, code: Int) = pill(label) { tapKey(code) }.also { row.addView(it) }
         fun mod(label: String, code: Int) = pill(label) { toggleMod(code) }.also { modButtons[code] = it; row.addView(it) }
         key("Esc", Keys.ESCAPE); key("Tab", Keys.TAB)
         mod("Ctrl", Keys.CONTROL); mod("⌥", Keys.OPTION); mod("⌘", Keys.CMD); mod("⇧", Keys.SHIFT)
         key("←", Keys.LEFT); key("↑", Keys.UP); key("↓", Keys.DOWN); key("→", Keys.RIGHT)
-        key("⌦", Keys.FWD_DELETE)
+        key("⌫", Keys.DELETE); key("⌦", Keys.FWD_DELETE); key("Enter", Keys.RETURN)
         val fkeys = intArrayOf(0x7A, 0x78, 0x63, 0x76, 0x60, 0x61, 0x62, 0x64, 0x65, 0x6D, 0x67, 0x6F)
         for ((i, c) in fkeys.withIndex()) key("F${i + 1}", c)
         row.addView(pill("Hide ⌨") { hideKeyboard() })
@@ -319,7 +359,7 @@ class StreamActivity : Activity() {
     private fun toggleMod(code: Int) {
         if (!latched.remove(code)) latched.add(code)
         modButtons[code]?.background = GradientDrawable().apply {
-            cornerRadius = dp(18f); setColor(if (code in latched) 0xFF4C8DFF.toInt() else 0x334C8DFF)
+            cornerRadius = dp(18f); setColor(if (code in latched) 0xFF4C8DFF.toInt() else 0x2EFFFFFF)
         }
     }
 
@@ -449,7 +489,25 @@ class StreamActivity : Activity() {
     inner class CursorOverlay(ctx: Context) : View(ctx) {
         private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
         private val edge = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.BLACK; style = Paint.Style.STROKE; strokeWidth = 3f }
+        private val ripples = ArrayList<Triple<Float, Float, Pair<Long, Boolean>>>()
+        private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = dp(2.5f) }
+
+        /** Short ring where a click landed (blue = left click, amber = right click). */
+        fun ring(x: Float, y: Float, right: Boolean) {
+            ripples.add(Triple(x, y, Pair(System.currentTimeMillis(), right)))
+            invalidate()
+        }
+
         override fun onDraw(c: Canvas) {
+            val now = System.currentTimeMillis()
+            ripples.removeAll { now - it.third.first > 320 }
+            for ((x, y, meta) in ripples) {
+                val t = (now - meta.first) / 320f
+                ringPaint.color = if (meta.second) 0xFFFFB547.toInt() else 0xFF6AA2FF.toInt()
+                ringPaint.alpha = ((1f - t) * 220).toInt()
+                c.drawCircle(x, y, dp(10f) + dp(18f) * t, ringPaint)
+            }
+            if (ripples.isNotEmpty()) postInvalidateOnAnimation()
             if (!store.trackpad) return
             val r = video.rect
             val x = r.left + cx * r.width()
@@ -463,14 +521,13 @@ class StreamActivity : Activity() {
 
     // ---- touch, mouse and phone keyboard input ----
     inner class InputView(ctx: Context) : View(ctx) {
-        private val slop = dp(10f)
+        private val slop = dp(8f)
         private var downX = 0f
         private var downY = 0f
         private var lastX = 0f
         private var lastY = 0f
         private var downAt = 0L
         private var dragging = false
-        private var longFired = false
         private var multi = false
         private var twoMode = 0 // 0 undecided, 1 scroll/pan, 2 pinch
         private var spread0 = 1f
@@ -501,12 +558,39 @@ class StreamActivity : Activity() {
             Native.mouseButton(h, button, true); Native.mouseButton(h, button, false)
         }
 
+        private var longArmed = false
+        private var vt: VelocityTracker? = null
+        private var flingVx = 0f
+        private var flingVy = 0f
+        private var flingLast = 0L
+
+        // Hold still for a moment: haptic tick; lift now = right click, move now = drag.
         private val longPress = Runnable {
             if (!dragging && !multi) {
-                longFired = true
+                longArmed = true
                 performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-                click(Native.BTN_RIGHT)
+                if (!store.trackpad) cursor.ring(downX, downY, true)
             }
+        }
+
+        /** Two-finger flick keeps scrolling and slows down, like a phone list. */
+        private val flingStep = object : Choreographer.FrameCallback {
+            override fun doFrame(now: Long) {
+                val h = handle
+                if (h == 0L) return
+                val dt = ((now - flingLast) / 1e9f).coerceIn(0.001f, 0.05f)
+                flingLast = now
+                val k = Native.height(h) / video.rect.height().coerceAtLeast(1f)
+                Native.scroll(h, flingVx * dt * k, flingVy * dt * k, true)
+                val decay = kotlin.math.exp(-dt * 3.2f)
+                flingVx *= decay; flingVy *= decay
+                if (hypot(flingVx, flingVy) > 60f) Choreographer.getInstance().postFrameCallback(this)
+            }
+        }
+
+        private fun stopFling() {
+            Choreographer.getInstance().removeFrameCallback(flingStep)
+            flingVx = 0f; flingVy = 0f
         }
 
         override fun onTouchEvent(e: MotionEvent): Boolean {
@@ -515,32 +599,36 @@ class StreamActivity : Activity() {
             if (e.isFromSource(InputDevice.SOURCE_MOUSE)) return mouse(e)
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    stopFling()
                     downX = e.x; downY = e.y; lastX = e.x; lastY = e.y
                     downAt = System.currentTimeMillis()
-                    dragging = false; longFired = false; multi = false; twoMode = 0
+                    dragging = false; longArmed = false; multi = false; twoMode = 0
                     tapDragArmed = store.trackpad && downAt - lastTapAt < 280
                     if (!store.trackpad) {
                         val (nx, ny) = norm(e.x, e.y)
                         moveTo(nx, ny)
                     }
-                    postDelayed(longPress, 450)
+                    postDelayed(longPress, 420)
                 }
                 MotionEvent.ACTION_POINTER_DOWN -> {
                     removeCallbacks(longPress)
                     if (dragging) { Native.mouseButton(h, Native.BTN_LEFT, false); dragging = false }
                     multi = true
+                    longArmed = false
                     twoMode = 0
                     twoStart = System.currentTimeMillis()
                     spread0 = spread(e)
                     lastCx = centroidX(e); lastCy = centroidY(e)
+                    vt?.recycle(); vt = VelocityTracker.obtain()
                 }
                 MotionEvent.ACTION_MOVE -> {
                     if (multi && e.pointerCount >= 2) {
+                        vt?.addMovement(e)
                         val cxp = centroidX(e); val cyp = centroidY(e)
                         val s = spread(e)
                         if (twoMode == 0) {
                             if (abs(s / spread0 - 1f) > 0.12f) twoMode = 2
-                            else if (hypot(cxp - lastCx, cyp - lastCy) > slop * 0.6f) twoMode = 1
+                            else if (hypot(cxp - lastCx, cyp - lastCy) > slop * 0.5f) twoMode = 1
                         }
                         if (twoMode == 2) {
                             video.zoomBy(s / spread0, cxp, cyp); spread0 = s
@@ -558,18 +646,24 @@ class StreamActivity : Activity() {
                         if (store.trackpad) {
                             if (moved || dragging) {
                                 removeCallbacks(longPress)
-                                if (tapDragArmed && !dragging) { Native.mouseButton(h, Native.BTN_LEFT, true); dragging = true }
+                                if ((tapDragArmed || longArmed) && !dragging) { Native.mouseButton(h, Native.BTN_LEFT, true); dragging = true }
                                 val r = video.rect
                                 val sens = 1.6f
                                 moveTo((cx + (e.x - lastX) * sens / r.width()).coerceIn(0f, 1f), (cy + (e.y - lastY) * sens / r.height()).coerceIn(0f, 1f))
                             }
-                        } else if ((moved || dragging) && !longFired) {
+                        } else if (moved || dragging) {
                             removeCallbacks(longPress)
                             if (!dragging) {
+                                // Press where the finger first touched, then follow it.
                                 val (sx, sy) = norm(downX, downY)
                                 moveTo(sx, sy)
                                 Native.mouseButton(h, Native.BTN_LEFT, true)
                                 dragging = true
+                            }
+                            // Every touch sample, not just the last one: smooth drags and drawing.
+                            for (i in 0 until e.historySize) {
+                                val (hx, hy) = norm(e.getHistoricalX(i), e.getHistoricalY(i))
+                                moveTo(hx, hy)
                             }
                             val (nx, ny) = norm(e.x, e.y)
                             moveTo(nx, ny)
@@ -580,14 +674,30 @@ class StreamActivity : Activity() {
                 MotionEvent.ACTION_POINTER_UP -> {
                     if (twoMode == 0 && System.currentTimeMillis() - twoStart < 300 && e.pointerCount == 2) {
                         click(Native.BTN_RIGHT)
+                        cursor.ring(centroidX(e), centroidY(e), true)
+                        twoMode = -1
+                    } else if (twoMode == 1 && video.zoom <= 1f) {
+                        vt?.let { t ->
+                            t.computeCurrentVelocity(1000)
+                            val vx = (t.getXVelocity(0) + t.getXVelocity(1)) / 2f
+                            val vy = (t.getYVelocity(0) + t.getYVelocity(1)) / 2f
+                            if (hypot(vx, vy) > 400f) {
+                                flingVx = vx; flingVy = vy; flingLast = System.nanoTime()
+                                Choreographer.getInstance().postFrameCallback(flingStep)
+                            }
+                        }
                         twoMode = -1
                     }
                 }
                 MotionEvent.ACTION_UP -> {
                     removeCallbacks(longPress)
+                    vt?.recycle(); vt = null
                     if (dragging) {
+                        if (!store.trackpad) { val (nx, ny) = norm(e.x, e.y); moveTo(nx, ny) }
                         Native.mouseButton(h, Native.BTN_LEFT, false)
-                    } else if (!multi && !longFired && hypot(e.x - downX, e.y - downY) <= slop) {
+                    } else if (!multi && longArmed) {
+                        click(Native.BTN_RIGHT)
+                    } else if (!multi && hypot(e.x - downX, e.y - downY) <= slop) {
                         val now = System.currentTimeMillis()
                         if (!store.trackpad) {
                             // Second tap of a double tap lands on the first one (fingers wobble).
@@ -598,16 +708,18 @@ class StreamActivity : Activity() {
                             } else {
                                 lastTapNx = nx; lastTapNy = ny
                             }
+                            cursor.ring(e.x, e.y, false)
                         }
                         click(Native.BTN_LEFT)
                         lastTapAt = now
                     }
-                    dragging = false; multi = false
+                    dragging = false; multi = false; longArmed = false
                 }
                 MotionEvent.ACTION_CANCEL -> {
                     removeCallbacks(longPress)
+                    vt?.recycle(); vt = null
                     if (dragging) Native.mouseButton(h, Native.BTN_LEFT, false)
-                    dragging = false; multi = false
+                    dragging = false; multi = false; longArmed = false
                 }
             }
             return true

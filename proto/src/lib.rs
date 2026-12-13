@@ -11,8 +11,10 @@ pub mod msg;
 pub mod pair;
 
 pub const MAGIC: &[u8; 4] = b"YNSI";
-pub const VERSION: u16 = 3;
+pub const VERSION: u16 = 4;
 pub const DEFAULT_PORT: u16 = 9300;
+/// iroh ALPN for connections from outside the LAN (bumped with VERSION).
+pub const REMOTE_ALPN: &[u8] = b"yansi/4";
 
 /// Wall clock in microseconds since UNIX epoch.
 pub fn now_us() -> u64 {

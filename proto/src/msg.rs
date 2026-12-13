@@ -5,7 +5,8 @@ use anyhow::{bail, Result};
 #[derive(Debug, Clone, PartialEq)]
 pub enum Msg {
     // client -> host
-    Hello { bitrate_kbps: u32, fps: u16, fec_pct: u8, view_only: bool },
+    /// `shard`: video shard payload bytes (0 = default `fec::SHARD`); remote links use less.
+    Hello { bitrate_kbps: u32, fps: u16, fec_pct: u8, view_only: bool, shard: u16 },
     MouseMove { x: f32, y: f32 },
     MouseButton { button: u8, down: bool },
     /// Line deltas (wheel) when `pixels == false`, pixel deltas (touchpad) otherwise.
@@ -23,6 +24,8 @@ pub enum Msg {
     Welcome { width: u16, height: u16, udp_port: u16, session: u32 },
     Pong { client_us: u64, host_us: u64 },
     Bye { reason: String },
+    /// Endpoint id for connecting from outside the LAN (empty = remote access off).
+    RemoteInfo { id: String },
 }
 
 pub const BTN_LEFT: u8 = 0;
@@ -63,8 +66,8 @@ impl Msg {
     pub fn encode(&self) -> Vec<u8> {
         let mut w = W(Vec::with_capacity(16));
         match self {
-            Msg::Hello { bitrate_kbps, fps, fec_pct, view_only } => {
-                w.u8(1).u32(*bitrate_kbps).u16(*fps).u8(*fec_pct).u8(*view_only as u8);
+            Msg::Hello { bitrate_kbps, fps, fec_pct, view_only, shard } => {
+                w.u8(1).u32(*bitrate_kbps).u16(*fps).u8(*fec_pct).u8(*view_only as u8).u16(*shard);
             }
             Msg::MouseMove { x, y } => { w.u8(2).f32(*x).f32(*y); }
             Msg::MouseButton { button, down } => { w.u8(3).u8(*button).u8(*down as u8); }
@@ -90,6 +93,10 @@ impl Msg {
                 w.u8(66);
                 w.0.extend_from_slice(reason.as_bytes());
             }
+            Msg::RemoteInfo { id } => {
+                w.u8(67);
+                w.0.extend_from_slice(id.as_bytes());
+            }
         }
         w.0
     }
@@ -97,7 +104,7 @@ impl Msg {
     pub fn decode(b: &[u8]) -> Result<Msg> {
         let mut r = R(b);
         Ok(match r.u8()? {
-            1 => Msg::Hello { bitrate_kbps: r.u32()?, fps: r.u16()?, fec_pct: r.u8()?, view_only: r.u8()? != 0 },
+            1 => Msg::Hello { bitrate_kbps: r.u32()?, fps: r.u16()?, fec_pct: r.u8()?, view_only: r.u8()? != 0, shard: r.u16()? },
             2 => Msg::MouseMove { x: r.f32()?, y: r.f32()? },
             3 => Msg::MouseButton { button: r.u8()?, down: r.u8()? != 0 },
             4 => Msg::Scroll { dx: r.f32()?, dy: r.f32()?, pixels: r.u8()? != 0 },
@@ -111,6 +118,7 @@ impl Msg {
             64 => Msg::Welcome { width: r.u16()?, height: r.u16()?, udp_port: r.u16()?, session: r.u32()? },
             65 => Msg::Pong { client_us: r.u64()?, host_us: r.u64()? },
             66 => Msg::Bye { reason: String::from_utf8_lossy(r.0).into_owned() },
+            67 => Msg::RemoteInfo { id: String::from_utf8_lossy(r.0).into_owned() },
             t => bail!("unknown message type {t}"),
         })
     }
@@ -122,7 +130,7 @@ mod tests {
     #[test]
     fn roundtrip() {
         let all = [
-            Msg::Hello { bitrate_kbps: 40000, fps: 60, fec_pct: 15, view_only: true },
+            Msg::Hello { bitrate_kbps: 40000, fps: 60, fec_pct: 15, view_only: true, shard: 1000 },
             Msg::MouseMove { x: 0.25, y: 0.75 },
             Msg::MouseButton { button: BTN_RIGHT, down: true },
             Msg::Scroll { dx: 0.0, dy: -3.0, pixels: false },
@@ -136,6 +144,7 @@ mod tests {
             Msg::Welcome { width: 1920, height: 1080, udp_port: 9300, session: 7 },
             Msg::Pong { client_us: 1, host_us: 2 },
             Msg::Bye { reason: "x".into() },
+            Msg::RemoteInfo { id: "ab".into() },
         ];
         for m in all {
             assert_eq!(Msg::decode(&m.encode()).unwrap(), m);

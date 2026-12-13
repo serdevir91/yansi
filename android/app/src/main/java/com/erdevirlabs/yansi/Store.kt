@@ -4,7 +4,7 @@ import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
 
-data class SavedHost(val name: String, var addr: String, val deviceId: String, val key: String, var lastUsed: Long = 0)
+data class SavedHost(val name: String, var addr: String, val deviceId: String, val key: String, var lastUsed: Long = 0, var remoteId: String = "")
 
 /** Saved Macs and settings in private SharedPreferences (backups are off in the manifest). */
 class Store(ctx: Context) {
@@ -23,6 +23,14 @@ class Store(ctx: Context) {
     var trackpad: Boolean
         get() = p.getBoolean("trackpad", false)
         set(v) = p.edit().putBoolean("trackpad", v).apply()
+    /** Bitrate cap over the internet (lowered automatically when the link is weak). */
+    var remoteMbps: Int
+        get() = p.getInt("remoteMbps", 12)
+        set(v) = p.edit().putInt("remoteMbps", v).apply()
+    /** Own iroh relay URL, empty = public relays. */
+    var relayUrl: String
+        get() = p.getString("relayUrl", "") ?: ""
+        set(v) = p.edit().putString("relayUrl", v.trim()).apply()
     var shareClipboard: Boolean
         get() = p.getBoolean("clipboard", true)
         set(v) = p.edit().putBoolean("clipboard", v).apply()
@@ -31,19 +39,22 @@ class Store(ctx: Context) {
         val arr = JSONArray(p.getString("hosts", "[]"))
         return MutableList(arr.length()) { i ->
             val o = arr.getJSONObject(i)
-            SavedHost(o.getString("name"), o.getString("addr"), o.getString("deviceId"), o.getString("key"), o.optLong("lastUsed"))
+            SavedHost(o.getString("name"), o.getString("addr"), o.getString("deviceId"), o.getString("key"), o.optLong("lastUsed"), o.optString("remoteId", ""))
         }
     }
 
     fun saveHosts(list: List<SavedHost>) {
         val arr = JSONArray()
-        for (h in list) arr.put(JSONObject().put("name", h.name).put("addr", h.addr).put("deviceId", h.deviceId).put("key", h.key).put("lastUsed", h.lastUsed))
+        for (h in list) arr.put(JSONObject().put("name", h.name).put("addr", h.addr).put("deviceId", h.deviceId).put("key", h.key).put("lastUsed", h.lastUsed).put("remoteId", h.remoteId))
         p.edit().putString("hosts", arr.toString()).apply()
     }
 
     fun upsert(h: SavedHost) {
-        val l = hosts().filter { it.name != h.name && it.addr != h.addr }.toMutableList()
+        val l = hosts().filter { it.name != h.name && (h.addr.isEmpty() || it.addr != h.addr) }.toMutableList()
         l.add(h)
         saveHosts(l)
     }
 }
+
+/** A remote id is 64 hex characters (the Mac shows it under Remote access). */
+fun isRemoteId(s: String) = s.trim().length == 64 && s.trim().all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }

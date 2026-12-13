@@ -1,7 +1,7 @@
 //! JNI bridge for the Android client (Kotlin class com.erdevirlabs.yansi.Native).
 //! Video frames are handed to Kotlin as Annex-B H.264 for MediaCodec.
 
-use clientcore::net::{self, Conn, Options};
+use clientcore::net::{self, Conn, Options, Target};
 use jni::objects::{JByteBuffer, JClass, JString};
 use jni::sys::{jboolean, jfloat, jint, jlong, jstring, JNI_TRUE};
 use jni::JNIEnv;
@@ -72,12 +72,15 @@ pub extern "system" fn Java_com_erdevirlabs_yansi_Native_pair(
     host: JString,
     code: JString,
     name: JString,
+    relay: JString,
 ) -> jstring {
-    let (host, code, name) = (jstr(&mut env, &host), jstr(&mut env, &code), jstr(&mut env, &name));
-    let r = match net::pair(&host, &code, &name) {
+    let (host, code, name, relay) = (jstr(&mut env, &host), jstr(&mut env, &code), jstr(&mut env, &name), jstr(&mut env, &relay));
+    let rid = if clientcore::remote::is_remote_id(&host) { host.trim().to_lowercase() } else { String::new() };
+    let r = match net::pair(&Target { lan: &host, remote_id: "", relay: &relay }, &code, &name) {
         Ok((addr, p)) => json!({
             "name": p.host_name,
-            "addr": addr.to_string(),
+            "addr": addr.map(|a| a.to_string()).unwrap_or_default(),
+            "remoteId": rid,
             "deviceId": proto::pair::hex(&p.device_id),
             "key": proto::pair::hex(&p.key),
         }),
@@ -91,13 +94,17 @@ pub extern "system" fn Java_com_erdevirlabs_yansi_Native_connect(
     mut env: JNIEnv,
     _c: JClass,
     addr: JString,
+    remote_id: JString,
+    relay: JString,
     key: JString,
     device_id: JString,
     kbps: jint,
+    remote_kbps: jint,
     fps: jint,
     fec: jint,
 ) -> jlong {
     let (addr, key, dev) = (jstr(&mut env, &addr), jstr(&mut env, &key), jstr(&mut env, &device_id));
+    let (rid, relay) = (jstr(&mut env, &remote_id), jstr(&mut env, &relay));
     let (Some(key), Some(dev)) = (proto::pair::unhex::<32>(&key), proto::pair::unhex::<16>(&dev)) else {
         set_error("broken saved key, pair again");
         return 0;
@@ -108,8 +115,10 @@ pub extern "system" fn Java_com_erdevirlabs_yansi_Native_connect(
         fec_pct: fec.clamp(0, 100) as u8,
         view_only: false,
         drop_pct: 0,
+        remote_kbps: remote_kbps.max(300) as u32,
+        relay: relay.clone(),
     };
-    match net::connect(&addr, &key, &dev, &opts) {
+    match net::connect(&Target { lan: &addr, remote_id: &rid, relay: &relay }, &key, &dev, &opts) {
         Ok(mut conn) => {
             let frames = std::mem::replace(&mut conn.frames, std::sync::mpsc::channel().1);
             let host_msgs = std::mem::replace(&mut conn.host_msgs, std::sync::mpsc::channel().1);
@@ -267,6 +276,10 @@ pub extern "system" fn Java_com_erdevirlabs_yansi_Native_stats(mut env: JNIEnv, 
         "fec": st.fec_recovered.load(Relaxed),
         "rttUs": st.rtt_us.load(Relaxed),
         "closed": st.closed.load(Relaxed),
+        "kbps": st.bitrate_kbps.load(Relaxed),
+        "path": s.conn.path(),
+        "pathLabel": s.conn.path_label(),
+        "remoteId": s.conn.remote_id.lock().unwrap().clone().unwrap_or_default(),
     });
     out(&mut env, &v.to_string())
 }

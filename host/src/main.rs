@@ -5,6 +5,7 @@ mod capture;
 mod clipboard;
 mod input;
 mod login;
+mod remote;
 mod server;
 mod state;
 mod ui;
@@ -192,6 +193,7 @@ fn main() -> Result<()> {
             }
         });
     }
+    remote::start(state.clone());
 
     if args.headless {
         let (screen, ax) = server::check_permissions(true);

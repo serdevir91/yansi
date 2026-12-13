@@ -8,8 +8,8 @@ object Native {
 
     external fun lastError(): String
     external fun discover(waitMs: Int): String
-    external fun pair(host: String, code: String, deviceName: String): String
-    external fun connect(addr: String, keyHex: String, deviceIdHex: String, kbps: Int, fps: Int, fec: Int): Long
+    external fun pair(host: String, code: String, deviceName: String, relay: String): String
+    external fun connect(addr: String, remoteId: String, relay: String, keyHex: String, deviceIdHex: String, kbps: Int, remoteKbps: Int, fps: Int, fec: Int): Long
     external fun width(h: Long): Int
     external fun height(h: Long): Int
     external fun nextFrame(h: Long, buf: ByteBuffer, timeoutMs: Int): Int

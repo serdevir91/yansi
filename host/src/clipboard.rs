@@ -114,3 +114,13 @@ mod tests {
         }
     }
 }
+
+/// The user's double-click speed (System Settings > Mouse), in seconds.
+pub fn double_click_interval() -> f64 {
+    let _pool = Pool::new();
+    unsafe {
+        let send: extern "C" fn(Id, Id) -> f64 = std::mem::transmute(objc_msgSend as *const c_void);
+        let v = send(objc_getClass(c"NSEvent".as_ptr()), sel(c"doubleClickInterval"));
+        if v.is_finite() && v > 0.05 && v < 5.0 { v } else { 0.5 }
+    }
+}

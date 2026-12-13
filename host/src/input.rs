@@ -18,6 +18,10 @@ pub struct Injector {
     flags: CGEventFlags,
     last_click: Option<(u8, Instant, CGPoint, i64)>,
     scroll_acc: (f32, f32),
+    pixel_acc: (f32, f32),
+    /// One event source for the whole session (creating one per event is slow).
+    src: Option<CGEventSource>,
+    double_click_ms: u128,
 }
 
 fn modifier_flag(keycode: u16) -> Option<CGEventFlags> {
@@ -43,11 +47,14 @@ impl Injector {
             flags: CGEventFlags::CGEventFlagNull,
             last_click: None,
             scroll_acc: (0.0, 0.0),
+            pixel_acc: (0.0, 0.0),
+            src: CGEventSource::new(CGEventSourceStateID::HIDSystemState).ok(),
+            double_click_ms: (crate::clipboard::double_click_interval() * 1000.0) as u128,
         }
     }
 
-    fn source() -> Option<CGEventSource> {
-        CGEventSource::new(CGEventSourceStateID::HIDSystemState).ok()
+    fn source(&self) -> Option<CGEventSource> {
+        self.src.clone().or_else(|| CGEventSource::new(CGEventSourceStateID::HIDSystemState).ok())
     }
 
     fn post(&self, ev: CGEvent) {
@@ -59,6 +66,7 @@ impl Injector {
         let b = self.display.bounds();
         let nx = nx.clamp(0.0, 1.0) as f64;
         let ny = ny.clamp(0.0, 1.0) as f64;
+        let prev = self.pos;
         self.pos = CGPoint::new(
             b.origin.x + nx * (b.size.width - 1.0),
             b.origin.y + ny * (b.size.height - 1.0),
@@ -72,8 +80,15 @@ impl Injector {
         } else {
             (CGEventType::MouseMoved, CGMouseButton::Left)
         };
-        if let Some(src) = Self::source() {
+        if let Some(src) = self.source() {
             if let Ok(ev) = CGEvent::new_mouse_event(src, ty, self.pos, btn) {
+                // Relative motion too: sliders, canvases and games read the deltas.
+                ev.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_X, (self.pos.x - prev.x).round() as i64);
+                ev.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_Y, (self.pos.y - prev.y).round() as i64);
+                if !matches!(ty, CGEventType::MouseMoved) {
+                    let clicks = self.last_click.map(|c| c.3).unwrap_or(1);
+                    ev.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, clicks);
+                }
                 self.post(ev);
             }
         }
@@ -101,9 +116,9 @@ impl Injector {
             let n = match self.last_click {
                 Some((b, t, p, n))
                     if b == button
-                        && t.elapsed().as_millis() < 450
-                        && (p.x - self.pos.x).abs() < 5.0
-                        && (p.y - self.pos.y).abs() < 5.0 => n + 1,
+                        && t.elapsed().as_millis() < self.double_click_ms
+                        && (p.x - self.pos.x).abs() < 6.0
+                        && (p.y - self.pos.y).abs() < 6.0 => n + 1,
                 _ => 1,
             };
             self.last_click = Some((button, Instant::now(), self.pos, n));
@@ -111,7 +126,7 @@ impl Injector {
         } else {
             self.last_click.map(|c| c.3).unwrap_or(1)
         };
-        if let Some(src) = Self::source() {
+        if let Some(src) = self.source() {
             if let Ok(ev) = CGEvent::new_mouse_event(src, ty, self.pos, btn) {
                 ev.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, clicks);
                 if button >= BTN_BACK {
@@ -124,9 +139,18 @@ impl Injector {
     }
 
     pub fn scroll(&mut self, dx: f32, dy: f32, pixels: bool) {
-        let Some(src) = Self::source() else { return };
+        let Some(src) = self.source() else { return };
         let ev = if pixels {
-            CGEvent::new_scroll_event(src, ScrollEventUnit::PIXEL, 2, dy.round() as i32, dx.round() as i32, 0)
+            // Keep the fractions: slow finger scrolls are many sub-pixel steps.
+            self.pixel_acc.0 += dx;
+            self.pixel_acc.1 += dy;
+            let (px, py) = (self.pixel_acc.0.trunc(), self.pixel_acc.1.trunc());
+            self.pixel_acc.0 -= px;
+            self.pixel_acc.1 -= py;
+            if px == 0.0 && py == 0.0 {
+                return;
+            }
+            CGEvent::new_scroll_event(src, ScrollEventUnit::PIXEL, 2, py as i32, px as i32, 0)
         } else {
             self.scroll_acc.0 += dx;
             self.scroll_acc.1 += dy;
@@ -165,7 +189,7 @@ impl Injector {
         } else {
             self.keys.remove(&keycode);
         }
-        if let Some(src) = Self::source() {
+        if let Some(src) = self.source() {
             if let Ok(ev) = CGEvent::new_keyboard_event(src, keycode, down) {
                 if (123..=126).contains(&keycode) {
                     // Arrow keys carry these flags on real hardware.
@@ -180,7 +204,7 @@ impl Injector {
 
     /// Type text as Unicode, independent of the Mac keyboard layout.
     pub fn type_text(&mut self, text: &str) {
-        let Some(src) = Self::source() else { return };
+        let Some(src) = self.source() else { return };
         let mut chunk: Vec<u16> = Vec::new();
         let flush = |chunk: &mut Vec<u16>| {
             if chunk.is_empty() {

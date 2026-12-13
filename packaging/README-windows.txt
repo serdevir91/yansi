@@ -6,7 +6,10 @@ Yansi client for Windows
    (needed to find the Mac and to receive the picture).
 3. Your Mac appears under "Macs on this network". Click Pair.
    On the Mac: menu-bar icon > Pair New Device. Type the 6-digit code it shows.
-   Done: from now on click Connect.
+   Done: from now on click Connect, at home or away. Away from home Yansi connects
+   over the internet by itself (no port forwarding needed). The Mac must be awake.
+   To pair from far away, type the Mac's Remote ID (host window > Remote access)
+   under "Add a Mac" instead of an address.
 
 While connected: F11 toggles fullscreen, Ctrl+Alt+Shift+M opens the menu (stats,
 bitrate, disconnect), Ctrl+Alt+Shift+Q disconnects. All other keys, the Windows key and

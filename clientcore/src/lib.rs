@@ -2,6 +2,7 @@
 //! pairing, connecting, UDP video receive with FEC, LAN discovery.
 
 pub mod net;
+pub mod remote;
 
 use proto::fec::{DISCOVER_LEN, KIND_ANNOUNCE, KIND_DISCOVER};
 use std::net::{SocketAddr, UdpSocket};

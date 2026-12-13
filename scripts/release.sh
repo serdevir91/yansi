@@ -21,11 +21,11 @@ cp packaging/README-windows.txt $W/README.txt
 cp dist/windows/yansi.exe $OUT/yansi-$V-windows-x64.exe
 
 M=$OUT/yansi-$V-macos-arm64; mkdir -p $M
-cp target/release/yansi $M/
+cp target/release/yansi $M/ && strip -S $M/yansi
 (cd $OUT && tar czf yansi-$V-macos-arm64.tar.gz yansi-$V-macos-arm64)
 
 H=$OUT/yansi-host-$V-macos-arm64; mkdir -p $H/scripts
-cp target/release/yansi-host $H/
+cp target/release/yansi-host $H/ && strip -S $H/yansi-host
 cp scripts/install_host.sh scripts/uninstall_host.sh scripts/make_signing_identity.sh $H/scripts/
 cp packaging/README-host.txt $H/README.txt
 (cd $OUT && tar czf yansi-host-$V-macos-arm64.tar.gz yansi-host-$V-macos-arm64)
@@ -45,6 +45,23 @@ if [[ -f "$DEVS" ]]; then
     if grep -rqF "$k" $OUT; then echo "ERROR: device key found in artifacts"; exit 1; fi
   done
 fi
+# The Mac's remote-access secret key (raw 32 bytes, also checked as hex).
+RKEY="$HOME/Library/Application Support/Yansi/remote_key"
+if [[ -f "$RKEY" ]]; then
+  python3 - "$RKEY" $OUT <<'PY' || { echo "ERROR: remote key found in artifacts"; exit 1; }
+import os, sys
+k = open(sys.argv[1], 'rb').read()
+needles = [k, k.hex().encode()] if len(k) >= 16 else []
+for root in sys.argv[2:]:
+    for d, _, fs in os.walk(root):
+        for f in fs:
+            data = open(os.path.join(d, f), 'rb').read()
+            if any(n in data for n in needles):
+                sys.exit(1)
+PY
+fi
+# No personal build paths in shipped files.
+if grep -rlaF "$HOME/" $OUT; then echo "ERROR: home path found in artifacts (above)"; exit 1; fi
 # Android signing password must never ship either.
 KSP=$(grep -E '^storePassword=' android/keystore.properties | cut -d= -f2-)
 if [[ -n "$KSP" ]] && grep -rqF "$KSP" $OUT; then echo "ERROR: keystore password found in artifacts"; exit 1; fi

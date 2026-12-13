@@ -1,20 +1,27 @@
 # Yansi: agent notes
 
-Low-latency remote desktop: macOS host, Windows/macOS/Android client, same LAN. Rust workspace.
+Low-latency remote desktop: macOS host, Windows/macOS/Android client, LAN or internet (iroh P2P). Rust workspace.
 Personal/LAN tool, not a store app (no IAP/review/update baseline).
 
 ## Layout
 - `proto/`: shared protocol. `crypto.rs` (hello v2 with mode + device id, HKDF, ChaCha20-Poly1305,
   sealed TCP framing), `pair.rs` (SPAKE2 6-digit code pairing -> per-device key), `msg.rs`
-  (control messages), `fec.rs` (frame -> 1180-byte shards, Reed-Solomon FEC, reassembly).
+  (control messages, `RemoteInfo` = host Remote ID), `fec.rs` (frame -> 400..1180-byte shards set by Hello.shard, Reed-Solomon FEC, reassembly).
 - `host/` (`yansi-host`, macOS only): `capture.rs` ScreenCaptureKit NV12 -> `vt.rs` VideoToolbox
   H.264 (ConstrainedHigh, low-latency rate control, no B-frames, IDR only on request) ->
   `server.rs` handshake/pairing, packetise + seal + token-bucket pacing over UDP. `input.rs` injects
   CGEvents. `state.rs` settings/devices/pairing/status (JSON in `~/Library/Application Support/Yansi`),
   `ui.rs` eframe window + tray-icon menu, `login.rs` start-at-login LaunchAgent, `main.rs` CLI +
-  single-instance socket (`host.sock`: `show`, `pair`).
+  single-instance socket (`host.sock`: `show`, `pair`, `rstr`). `remote.rs` iroh endpoint
+  (key `remote_key` 0600, ALPN `proto::REMOTE_ALPN`): each QUIC conn is bridged to loopback
+  (bi stream <-> TCP 127.0.0.1:port, datagrams <-> UDP), so `server.rs` sees a 127.0.0.1 peer;
+  `label_for(peer)` gives "internet (direct/relay)". Spawns `caffeinate -i -w <pid>` if keep_awake.
 - `clientcore/`: shared by desktop + Android. `net.rs` TCP control + UDP receive/FEC/loss ->
   keyframe request, pairing, `Conn.host_msgs` (host clipboard); `lib.rs` discovery.
+  `Target{lan, remote_id, relay}`: LAN first (1.5 s if a remote id exists), then `remote.rs`
+  bridge (local TCP listener + UDP socket over one iroh conn). Path-aware ABR thread in `net.rs`
+  (relay cap 700 kbps, min 300, backs off on loss >3 % or RTT rise). Public n0 relays ~1 Mbit/s.
+  Test env: `YANSI_NO_LAN=1`, `YANSI_RELAY_ONLY=1`, `YANSI_DEBUG=1`.
 - `host/clipboard.rs`: NSPasteboard text (change count polled every 300 ms, echo-guarded).
   `input.rs` also types Unicode text (Msg::Text, used by the Android keyboard).
 - `client/` (`yansi`, Windows + macOS): `main.rs` winit app (launcher / streaming states) + openh264 decode thread;
@@ -30,7 +37,7 @@ Personal/LAN tool, not a store app (no IAP/review/update baseline).
 
 ## Protocol
 - One port (default 9300) for TCP control and UDP video.
-- TCP: plaintext hello (MAGIC, VERSION=3, mode 0 session / 1 pair, device id, nonce), then every
+- TCP: plaintext hello (MAGIC, VERSION=4, mode 0 session / 1 pair, device id, nonce), then every
   message sealed with that device's key; the first client message (Hello) proves the key.
   Device id all-zero = legacy master key file (off unless created in Advanced).
   Pair mode only works while the Mac shows a code (2 min, 3 wrong codes close it). At most 4 unauthenticated connections; failed auth waits 1 s.
@@ -56,12 +63,14 @@ Personal/LAN tool, not a store app (no IAP/review/update baseline).
 - Screenshots from an agent shell (no Screen Recording there): run `yansi-host dump` as a one-off
   launchd job (`launchctl submit -l yansi.snap -- "<app>/Contents/MacOS/yansi-host" dump x.h264
   --seconds 1`), then `ffmpeg -i x.h264 -frames:v 1 x.png`.
+- Clipboard round trip: `cargo run -p clientcore --example cliptest` (needs `LC_ALL=en_US.UTF-8`
+  for pbcopy/pbpaste).
 - Encoder check without network: `yansi-host dump out.h264 --seconds 5`.
 
 ## Rules
 - Permissions (Screen Recording, Accessibility) belong to the signed app bundle; keep the
   identity in `~/Library/Application Support/Yansi/signing/` so grants survive rebuilds. Never ad-hoc sign the bundle.
-- The signing dir, `devices.json`, `client.json` and `dist/` hold secrets: never commit them.
+- The signing dir, `devices.json`, `client.json`, `remote_key` and `dist/` hold secrets: never commit them.
   `release.sh` fails if the master key or any paired-device key appears in an artifact.
 - egui needs the `default_fonts` feature in the client (without it all text is boxes).
 - egui texture deltas must be applied every frame even if the surface frame is skipped.
@@ -71,4 +80,5 @@ Personal/LAN tool, not a store app (no IAP/review/update baseline).
 
 ## Next
 Windows hardware decode (Media Foundation / D3D11) if openh264 is slow, audio (SCK audio + Opus),
-remote cursor shape, image/file clipboard. The Windows hook is untested on real hardware.
+remote cursor shape, image/file clipboard. The Windows hook and NAT traversal between two
+real networks are untested; touch feel only checked on the emulator.

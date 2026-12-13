@@ -24,6 +24,9 @@ pub struct SavedHost {
     pub key: String,
     #[serde(default)]
     pub last_used: u64,
+    /// The Mac's remote id: reach it from outside the LAN (empty = LAN only).
+    #[serde(default)]
+    pub remote_id: String,
 }
 
 impl SavedHost {
@@ -52,6 +55,10 @@ pub struct Settings {
     pub view_only: bool,
     /// Share copied text with the Mac (both ways).
     pub share_clipboard: bool,
+    /// Bitrate cap over the internet (lowered automatically on loss).
+    pub remote_mbps: u32,
+    /// Own iroh relay URL (empty = public relays).
+    pub relay_url: String,
 }
 
 impl Default for Settings {
@@ -66,6 +73,8 @@ impl Default for Settings {
             fullscreen: false,
             view_only: false,
             share_clipboard: true,
+            remote_mbps: 12,
+            relay_url: String::new(),
         }
     }
 }
@@ -147,6 +156,7 @@ impl Config {
                         device_id: proto::pair::hex(&[0u8; 16]),
                         key: proto::pair::hex(&k),
                         last_used: 0,
+                        remote_id: String::new(),
                     });
                 }
             }
@@ -155,7 +165,7 @@ impl Config {
 
     /// Add or replace (same Mac name or same address) a paired host.
     pub fn upsert(&mut self, h: SavedHost) {
-        self.hosts.retain(|x| x.name != h.name && x.addr != h.addr);
+        self.hosts.retain(|x| x.name != h.name && (h.addr.is_empty() || x.addr != h.addr));
         self.hosts.push(h);
         self.save();
     }

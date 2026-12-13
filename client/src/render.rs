@@ -254,10 +254,12 @@ impl Renderer {
             }
         }
         self.draw_inner(ui.as_ref());
-        if let Some(ui) = &ui {
+        if let Some(mut ui) = ui {
             for id in &ui.textures.free {
                 self.egui.free_texture(id);
             }
+            // Mark the deltas as applied (egui asserts this on drop in debug builds).
+            ui.textures.clear();
         }
     }
 

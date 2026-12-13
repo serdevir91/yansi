@@ -6,9 +6,10 @@ use proto::crypto::{self, SealedReader, SealedWriter, SessionKeys, CH_UDP};
 use proto::fec::{Assembler, Frame, CLEAR_HDR, KIND_PUNCH, KIND_VIDEO};
 use proto::msg::Msg;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use crate::remote::{self, Bridge};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
@@ -22,6 +23,8 @@ pub struct Stats {
     /// host clock - client clock, microseconds.
     pub clock_offset_us: AtomicI64,
     pub closed: AtomicBool,
+    /// Current video bitrate (changes with adaptive bitrate on internet paths).
+    pub bitrate_kbps: AtomicU32,
 }
 
 pub struct Conn {
@@ -32,10 +35,27 @@ pub struct Conn {
     pub stats: Arc<Stats>,
     /// Messages from the host other than pongs (clipboard, bye).
     pub host_msgs: Receiver<Msg>,
+    /// The Mac's remote id, once it tells us (save it to connect from anywhere later).
+    pub remote_id: Arc<Mutex<Option<String>>>,
+    path: Arc<AtomicU8>,
     tcp: TcpStream,
+    _bridge: Option<Bridge>,
 }
 
 impl Conn {
+    /// remote::PATH_LAN / PATH_DIRECT / PATH_RELAY.
+    pub fn path(&self) -> u8 {
+        self.path.load(Ordering::Relaxed)
+    }
+
+    pub fn path_label(&self) -> &'static str {
+        match self.path() {
+            remote::PATH_DIRECT => "internet, direct",
+            remote::PATH_RELAY => "internet, relay",
+            _ => "local network",
+        }
+    }
+
     /// End the session: all worker threads stop and the host sees the TCP close.
     pub fn close(&self) {
         let _ = self.ctrl.send(Msg::ReleaseAll);
@@ -58,6 +78,17 @@ pub struct Options {
     pub fec_pct: u8,
     pub view_only: bool,
     pub drop_pct: u8,
+    /// Bitrate cap over the internet (kbps, 0 = 12000). Lowered further on loss.
+    pub remote_kbps: u32,
+    /// Own iroh relay URL (empty = public relays).
+    pub relay: String,
+}
+
+/// Where a Mac can be reached: LAN address and/or remote id (either may be empty).
+pub struct Target<'a> {
+    pub lan: &'a str,
+    pub remote_id: &'a str,
+    pub relay: &'a str,
 }
 
 /// "ip", "ip:port", "name" or "[v6]:port" -> socket address (default port 9300).
@@ -77,31 +108,73 @@ pub fn resolve(host: &str) -> Result<SocketAddr> {
 }
 
 fn open_tcp(addr: SocketAddr) -> Result<TcpStream> {
-    let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(4))
+    open_tcp_in(addr, Duration::from_secs(4))
+}
+
+fn open_tcp_in(addr: SocketAddr, timeout: Duration) -> Result<TcpStream> {
+    let tcp = TcpStream::connect_timeout(&addr, timeout)
         .with_context(|| format!("cannot reach {addr} (is Yansi Host running? firewall?)"))?;
     tcp.set_nodelay(true)?;
     tcp.set_read_timeout(Some(Duration::from_secs(5)))?;
     Ok(tcp)
 }
 
-/// Pair with a host using the 6-digit code it shows. Returns the resolved address too.
-pub fn pair(host: &str, code: &str, device_name: &str) -> Result<(SocketAddr, proto::pair::Paired)> {
-    let addr = resolve(host)?;
-    let mut tcp = open_tcp(addr)?;
+/// LAN first (short timeout when a remote id is known), then over the internet.
+fn open_target(t: &Target) -> Result<(TcpStream, SocketAddr, Option<Bridge>)> {
+    let lan = t.lan.trim();
+    let rid = if remote::is_remote_id(t.remote_id) {
+        Some(t.remote_id.trim())
+    } else if remote::is_remote_id(lan) {
+        Some(lan)
+    } else {
+        None
+    };
+    // Test aid: YANSI_NO_LAN=1 skips the LAN address.
+    let lan = if std::env::var_os("YANSI_NO_LAN").is_some() && rid.is_some() { "" } else { lan };
+    if !lan.is_empty() && !remote::is_remote_id(lan) {
+        let timeout = Duration::from_millis(if rid.is_some() { 1500 } else { 4000 });
+        match resolve(lan).and_then(|a| open_tcp_in(a, timeout).map(|s| (s, a))) {
+            Ok((s, a)) => return Ok((s, a, None)),
+            Err(e) if rid.is_none() => return Err(e),
+            Err(_) => {}
+        }
+    }
+    let Some(rid) = rid else { bail!("no address for this Mac") };
+    let b = remote::open(rid, t.relay)?;
+    let s = open_tcp(b.tcp)?;
+    Ok((s, b.tcp, Some(b)))
+}
+
+/// Pair with a host using the 6-digit code it shows. Returns the LAN address (None over
+/// the internet).
+pub fn pair(t: &Target, code: &str, device_name: &str) -> Result<(Option<SocketAddr>, proto::pair::Paired)> {
+    let (mut tcp, addr, bridge) = open_target(t)?;
     tcp.set_read_timeout(Some(Duration::from_secs(20)))?;
     crypto::client_handshake(&mut tcp, crypto::MODE_PAIR, &crypto::MASTER_DEVICE)?;
     let p = proto::pair::client_pair(&mut tcp, code, device_name)?;
-    Ok((addr, p))
+    Ok((if bridge.is_some() { None } else { Some(addr) }, p))
 }
 
-pub fn connect(host: &str, key: &[u8; 32], device_id: &[u8; 16], o: &Options) -> Result<Conn> {
-    let addr = resolve(host)?;
-    let mut tcp = open_tcp(addr)?;
+/// Video cap on the public relay path and the lowest adaptive bitrate (kbps).
+pub const RELAY_KBPS: u32 = 700;
+pub const MIN_KBPS: u32 = 300;
+
+pub fn connect(t: &Target, key: &[u8; 32], device_id: &[u8; 16], o: &Options) -> Result<Conn> {
+    let (mut tcp, addr, bridge) = open_target(t)?;
+    // Internet: shards sized to the path, bitrate capped (and adapted below).
+    let shard = bridge.as_ref().map_or(0, |b| (b.max_datagram.saturating_sub(proto::fec::CLEAR_HDR + proto::fec::SHARD_HDR + crypto::TAG_LEN + 8)).min(proto::fec::SHARD) as u16);
+    let cap = if o.remote_kbps == 0 { 12_000 } else { o.remote_kbps };
+    let bitrate_kbps = match &bridge {
+        Some(b) if b.path.load(Ordering::Relaxed) == remote::PATH_RELAY => o.bitrate_kbps.min(cap).min(RELAY_KBPS),
+        Some(_) => o.bitrate_kbps.min(cap),
+        None => o.bitrate_kbps,
+    };
+    let path = bridge.as_ref().map_or_else(|| Arc::new(AtomicU8::new(remote::PATH_LAN)), |b| b.path.clone());
     let (cn, hn) = crypto::client_handshake(&mut tcp, crypto::MODE_SESSION, device_id)?;
     let keys = SessionKeys::derive(key, &cn, &hn);
     let mut writer = SealedWriter::new(tcp.try_clone()?, keys.client_to_host.clone());
     let mut reader = SealedReader::new(tcp.try_clone()?, keys.host_to_client.clone());
-    writer.send(&Msg::Hello { bitrate_kbps: o.bitrate_kbps, fps: o.fps, fec_pct: o.fec_pct, view_only: o.view_only }.encode())?;
+    writer.send(&Msg::Hello { bitrate_kbps, fps: o.fps, fec_pct: o.fec_pct, view_only: o.view_only, shard }.encode())?;
     let (width, height, udp_port, session) = match reader.recv().map(|b| Msg::decode(&b)) {
         Ok(Ok(Msg::Welcome { width, height, udp_port, session })) => (width, height, udp_port, session),
         Ok(Ok(Msg::Bye { reason })) => bail!("host refused: {reason}"),
@@ -115,10 +188,15 @@ pub fn connect(host: &str, key: &[u8; 32], device_id: &[u8; 16], o: &Options) ->
     let _ = sock.set_recv_buffer_size(8 * 1024 * 1024);
     // Not connect()ed: a Mac with Ethernet + Wi-Fi on one subnet may answer from either
     // address. Every datagram is authenticated, so any source is accepted.
-    let udp_peer = SocketAddr::new(addr.ip(), udp_port);
+    let udp_peer = match &bridge {
+        Some(b) => b.udp,
+        None => SocketAddr::new(addr.ip(), udp_port),
+    };
     udp.set_read_timeout(Some(Duration::from_millis(20)))?;
 
     let stats = Arc::new(Stats::default());
+    stats.bitrate_kbps.store(bitrate_kbps, Ordering::Relaxed);
+    let remote_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let (ctrl_tx, ctrl_rx) = mpsc::channel::<Msg>();
     let (frame_tx, frame_rx) = mpsc::channel::<Frame>();
 
@@ -138,6 +216,7 @@ pub fn connect(host: &str, key: &[u8; 32], device_id: &[u8; 16], o: &Options) ->
     let (host_tx, host_rx) = mpsc::channel::<Msg>();
     {
         let stats = stats.clone();
+        let remote_id = remote_id.clone();
         std::thread::spawn(move || {
             let mut best_rtt = u64::MAX;
             let mut best_at = Instant::now();
@@ -146,6 +225,12 @@ pub fn connect(host: &str, key: &[u8; 32], device_id: &[u8; 16], o: &Options) ->
                     Ok(m) => m,
                     Err(_) => break,
                 };
+                if let Msg::RemoteInfo { id } = &m {
+                    if remote::is_remote_id(id) {
+                        *remote_id.lock().unwrap() = Some(id.clone());
+                    }
+                    continue;
+                }
                 if !matches!(m, Msg::Pong { .. }) {
                     let _ = host_tx.send(m);
                     continue;
@@ -208,7 +293,76 @@ pub fn connect(host: &str, key: &[u8; 32], device_id: &[u8; 16], o: &Options) ->
         std::thread::spawn(move || video_rx(udp, h2c, stats, ctrl, frame_tx, drop_pct));
     }
 
-    Ok(Conn { width: width as u32, height: height as u32, ctrl: ctrl_tx, frames: frame_rx, stats, host_msgs: host_rx, tcp })
+    // Adaptive bitrate on internet paths. Public relays are slow (about 1 Mbit/s), so the
+    // relay path gets a low cap; congestion shows as loss or as RTT growing over its floor.
+    if bridge.is_some() {
+        let tx = ctrl_tx.clone();
+        let stats = stats.clone();
+        let path = path.clone();
+        let target = bitrate_kbps;
+        std::thread::spawn(move || {
+            let debug = std::env::var_os("YANSI_DEBUG").is_some();
+            let (mut rx0, mut lost0) = (0u64, 0u64);
+            let mut clean = 0;
+            let mut base_rtt = u64::MAX;
+            let mut last_path = path.load(Ordering::Relaxed);
+            while !stats.closed.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_secs(1));
+                let rx = stats.frames_rx.load(Ordering::Relaxed);
+                let lost = stats.frames_lost.load(Ordering::Relaxed);
+                let (d_rx, d_lost) = (rx - rx0, lost - lost0);
+                (rx0, lost0) = (rx, lost);
+                let cur = stats.bitrate_kbps.load(Ordering::Relaxed);
+                let rtt = stats.rtt_us.load(Ordering::Relaxed) / 1000;
+                let p = path.load(Ordering::Relaxed);
+                let cap = if p == remote::PATH_RELAY { RELAY_KBPS.min(target) } else { target };
+                if p != last_path {
+                    base_rtt = u64::MAX;
+                }
+                if rtt > 0 {
+                    base_rtt = base_rtt.min(rtt);
+                }
+                let lossy = d_lost * 100 > (d_rx + d_lost).max(1) * 3;
+                let queued = base_rtt != u64::MAX && rtt > base_rtt * 2 + 150;
+                let next = if cur > cap {
+                    clean = 0;
+                    cap
+                } else if lossy || queued {
+                    clean = 0;
+                    (cur * 7 / 10).max(MIN_KBPS)
+                } else if p == remote::PATH_DIRECT && last_path == remote::PATH_RELAY {
+                    // Hole punching succeeded: jump back up.
+                    (target / 2).max(cur)
+                } else {
+                    clean += 1;
+                    if clean >= 3 { (cur * 115 / 100).min(cap).max(cur) } else { cur }
+                };
+                last_path = p;
+                if debug {
+                    eprintln!("abr: path {p} rx {d_rx} lost {d_lost} kbps {cur}->{next} rtt {rtt} (floor {base_rtt})");
+                }
+                if next != cur {
+                    stats.bitrate_kbps.store(next, Ordering::Relaxed);
+                    if tx.send(Msg::SetBitrate { kbps: next }).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
+    Ok(Conn {
+        width: width as u32,
+        height: height as u32,
+        ctrl: ctrl_tx,
+        frames: frame_rx,
+        stats,
+        host_msgs: host_rx,
+        remote_id,
+        path,
+        tcp,
+        _bridge: bridge,
+    })
 }
 
 fn video_rx(udp: UdpSocket, h2c: ChaCha20Poly1305, stats: Arc<Stats>, ctrl: Sender<Msg>, out: Sender<Frame>, drop_pct: u8) {
@@ -267,7 +421,8 @@ fn video_rx(udp: UdpSocket, h2c: ChaCha20Poly1305, stats: Arc<Stats>, ctrl: Send
             }
         }
         // Frames stuck incomplete for too long are lost.
-        let expired = asm.expire(80);
+        // Wait longer for stragglers on slow paths.
+        let expired = asm.expire((stats.rtt_us.load(Ordering::Relaxed) / 1000 + 40).max(80));
         if expired > 0 {
             // Counted as lost via the frame-id gap when the next frame completes.
             broken = true;

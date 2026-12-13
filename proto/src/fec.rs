@@ -15,8 +15,18 @@ pub const KIND_DISCOVER: u8 = 3;
 pub const KIND_ANNOUNCE: u8 = 4;
 pub const DISCOVER_LEN: usize = 96;
 pub const CLEAR_HDR: usize = 9;
-/// Shard payload bytes. Keeps datagrams <= 1227 bytes (fits Tailscale's 1280 MTU).
+/// Default shard payload bytes. Keeps datagrams <= 1227 bytes (fits Tailscale's 1280 MTU).
 pub const SHARD: usize = 1180;
+/// Smallest shard size a client may ask for (remote links with a small path MTU).
+pub const MIN_SHARD: usize = 400;
+
+/// Shard size to use for a client request (0 = default).
+pub fn shard_size(requested: u16) -> usize {
+    match requested {
+        0 => SHARD,
+        n => (n as usize).clamp(MIN_SHARD, SHARD),
+    }
+}
 pub const MAX_DATA_SHARDS: usize = 64;
 pub const SHARD_HDR: usize = 22;
 
@@ -92,8 +102,10 @@ pub fn packetize(
     capture_us: u64,
     data: &[u8],
     fec_pct: u8,
+    shard: usize,
 ) -> Vec<Vec<u8>> {
-    let total_shards = data.len().div_ceil(SHARD).max(1);
+    let shard = shard.clamp(MIN_SHARD, SHARD);
+    let total_shards = data.len().div_ceil(shard).max(1);
     let blocks = total_shards.div_ceil(MAX_DATA_SHARDS);
     assert!(blocks <= 255, "frame too large");
     let mut out = Vec::new();
@@ -103,11 +115,11 @@ pub fn packetize(
         let p = parity_for(d, fec_pct);
         let mut shards: Vec<Vec<u8>> = (0..d + p)
             .map(|i| {
-                let mut s = vec![0u8; SHARD];
+                let mut s = vec![0u8; shard];
                 if i < d {
-                    let start = (first + i) * SHARD;
+                    let start = (first + i) * shard;
                     if start < data.len() {
-                        let end = (start + SHARD).min(data.len());
+                        let end = (start + shard).min(data.len());
                         s[..end - start].copy_from_slice(&data[start..end]);
                     }
                 }
@@ -129,7 +141,7 @@ pub fn packetize(
                 frame_len: data.len() as u32,
                 capture_us,
             };
-            let mut pkt = Vec::with_capacity(SHARD_HDR + SHARD);
+            let mut pkt = Vec::with_capacity(SHARD_HDR + shard);
             h.write(&mut pkt);
             pkt.extend_from_slice(&s);
             out.push(pkt);
@@ -139,6 +151,7 @@ pub fn packetize(
 }
 
 struct Block {
+    len: usize,
     d: usize,
     p: usize,
     shards: Vec<Option<Vec<u8>>>,
@@ -191,7 +204,7 @@ impl Assembler {
     pub fn push(&mut self, payload: &[u8]) -> Option<Frame> {
         let h = ShardHeader::read(payload)?;
         let body = &payload[SHARD_HDR..];
-        if body.len() != SHARD || h.blocks == 0 || h.block >= h.blocks {
+        if body.len() < MIN_SHARD || body.len() > SHARD || h.blocks == 0 || h.block >= h.blocks {
             return None;
         }
         let (d, p) = (h.data_shards as usize, h.parity_shards as usize);
@@ -216,13 +229,14 @@ impl Assembler {
             return None;
         }
         let blk = pend.blocks[h.block as usize].get_or_insert_with(|| Block {
+            len: body.len(),
             d,
             p,
             shards: vec![None; d + p],
             received: 0,
             done: false,
         });
-        if blk.done || blk.d != d || blk.p != p {
+        if blk.done || blk.d != d || blk.p != p || blk.len != body.len() {
             return None;
         }
         let slot = &mut blk.shards[h.shard as usize];
@@ -302,7 +316,7 @@ mod tests {
     fn run(len: usize, fec: u8, drop_every: usize) -> Option<Vec<u8>> {
         let data: Vec<u8> = (0..len).map(|i| (i * 7 + 3) as u8).collect();
         let mut rs = RsCache::default();
-        let pkts = packetize(&mut rs, 5, FLAG_KEYFRAME, 99, &data, fec);
+        let pkts = packetize(&mut rs, 5, FLAG_KEYFRAME, 99, &data, fec, if len % 2 == 0 { SHARD } else { 1000 });
         let mut a = Assembler::new();
         let mut out = None;
         for (i, p) in pkts.iter().enumerate() {

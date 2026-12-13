@@ -12,3 +12,8 @@ allow incoming connections for Yansi Host.
 
 Pair a computer: menu-bar icon > Pair New Device, then type the code in Yansi on the
 other computer. Remove devices any time in the window.
+
+Remote access (on by default): clients you paired can connect over the internet with no
+port forwarding. The host window shows the Remote ID and whether it is online. Public
+relays are slow (about 1 Mbit/s) and only used when no direct path can be made; you can
+set your own iroh relay URL there, or switch remote access off for LAN only.

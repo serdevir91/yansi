@@ -1,14 +1,15 @@
 # Yansi
 
-Low-latency remote desktop for your own Mac over your home Wi-Fi or LAN, written in Rust.
+Low-latency remote desktop for your own Mac, at home or from anywhere, written in Rust.
 The Mac streams its screen as hardware-encoded H.264. You control it from a Windows PC
-(or another Mac) with mouse and keyboard, or from an Android phone or tablet by touch. It works like Parsec, but there is no account,
-no cloud relay and no third-party server: the client connects straight to your Mac.
+(or another Mac) with mouse and keyboard, or from an Android phone or tablet by touch. It works
+like Parsec, but there is no account and no server to run: on your network the client connects
+straight to your Mac, and over the internet it punches a direct peer-to-peer path.
 
-> **Status: v0.3, early.** Video, input, clipboard sync, pairing with a 6-digit code, a
-> settings window on every side and an Android app work. Audio and hardware decoding on
-> Windows are not done yet (see [Roadmap](#roadmap)). v0.3 changed the protocol: update the
-> Mac and every client together (0.2 clients cannot connect to a 0.3 Mac).
+> **Status: v1.0.** Video, input, clipboard sync, pairing with a 6-digit code, remote access
+> over the internet, a settings window on every side and an Android app work. Audio and
+> hardware decoding on Windows are not done yet (see [Roadmap](#roadmap)). v1.0 changed the
+> protocol: update the Mac and every client together (0.3 clients cannot connect to a 1.0 Mac).
 
 ## Features
 
@@ -18,6 +19,9 @@ no cloud relay and no third-party server: the client connects straight to your M
 - **High bitrate on Wi-Fi.** Packets are paced so Wi-Fi queues don't overflow. Reed-Solomon
   forward error correction rebuilds lost packets without a round trip. If a frame still can't
   be rebuilt, the client asks for a fresh keyframe instead of showing a corrupted picture.
+- **Works away from home.** Pair once, then connect from any network: another Wi-Fi, mobile
+  data, the office. No port forwarding, no VPN and no server of your own. See
+  [Remote access](#remote-access).
 - **Easy, safe pairing.** The Mac shows a 6-digit code, you type it on the other computer.
   The code is checked with SPAKE2 (a password-authenticated key exchange), so it is never sent
   and cannot be guessed offline. Each paired device gets its own 256-bit key, and you can
@@ -33,8 +37,9 @@ no cloud relay and no third-party server: the client connects straight to your M
 - **Fullscreen with F11.** F11 switches the stream window to fullscreen and back.
 - **Shared clipboard.** Text you copy on one side can be pasted on the other (can be turned off
   on both sides).
-- **Android app.** The Mac acts like a touchscreen: tap to click, long press for right click,
-  drag, two fingers to scroll, pinch to zoom. A trackpad mode moves a cursor like a laptop
+- **Android app.** The Mac acts like a touchscreen: tap to click, double-tap, press and hold
+  then lift for right click, press and hold then move to drag, two fingers to scroll (with
+  fling), pinch to zoom. A trackpad mode moves a cursor like a laptop
   touchpad. One button opens the phone keyboard with a row of Esc, Tab, Ctrl, ⌥, ⌘, ⇧, arrows
   and F1 to F12. Copy and Paste buttons move text between the phone and the Mac. Video uses
   the phone's hardware decoder.
@@ -51,6 +56,8 @@ no cloud relay and no third-party server: the client connects straight to your M
 
 - TCP and UDP both use **port 9300**. TCP carries the handshake, input, pings and keyframe
   requests. UDP carries video.
+- Away from home, the same TCP and UDP traffic is carried inside one QUIC connection made with
+  [iroh](https://iroh.computer) (see [Remote access](#remote-access)).
 - The client sends authenticated "punch" packets. The host streams only to the address of
   the latest valid punch, and a replayed or forged packet is ignored.
 
@@ -69,9 +76,12 @@ your Mac**.
   window ends its session at once and locks it out.
 - The host does nothing for a connection that cannot prove a valid key. At most 4
   unauthenticated connections are kept, and each failed attempt waits 1 second.
-- **Use it on networks you trust (home LAN, or a VPN such as Tailscale/WireGuard).**
-  Do **not** forward port 9300 on your router to the internet. You can make the host listen
-  on one address only and turn off LAN discovery in its window.
+- **Remote access** never opens a port on your router. The Mac is reachable only by its
+  Remote ID, and a connection still has to prove a paired device key before anything happens.
+  Relay servers only pass on encrypted QUIC packets; inside them the stream is encrypted again
+  with the device key. Turn *Remote access* off in the host window if you want LAN only.
+- Do **not** forward port 9300 on your router to the internet; remote access does not need it.
+  You can make the host listen on one address only and turn off LAN discovery in its window.
 - The client has a *View only* setting that never sends input.
 - The host runs as your user, not as root. It needs the **Screen Recording** and
   **Accessibility** permissions, and you can withdraw them at any time in System Settings.
@@ -83,8 +93,10 @@ your Mac**.
 - **Host:** a Mac with Apple Silicon, macOS 13 or newer.
 - **Client:** Windows 10/11 x64 with a DirectX 12 or Vulkan capable GPU, a Mac with
   Apple Silicon, or Android 8.0 or newer (arm64 or x86_64).
-- Both devices on the same network. Discovery uses a UDP broadcast on port 9300. 5 GHz or 6 GHz Wi-Fi, or Ethernet on the Mac, is
-  recommended.
+- At home: both devices on the same network. Discovery uses a UDP broadcast on port 9300.
+  5 GHz or 6 GHz Wi-Fi, or Ethernet on the Mac, is recommended.
+- Away: internet on both sides. The Mac must be awake (the host keeps it from sleeping while
+  remote access is on; switch this off in its window).
 
 ## Install
 
@@ -114,7 +126,8 @@ In the window, the **Permissions** card shows what is missing. Click *Open Setti
 Yansi Host.
 
 The window also holds every host setting: display, resolution, Mac cursor, packet pacing,
-LAN discovery, port and listen address, start at login, paired devices and the log.
+LAN discovery, port and listen address, remote access, start at login, paired devices and
+the log.
 Closing the window keeps Yansi running in the menu bar.
 
 ### 2. Windows (client)
@@ -138,10 +151,35 @@ Use `yansi-<version>-macos-arm64.tar.gz`. It has the same start screen as on Win
 
 1. Download `yansi-<version>-android.apk` from [Releases](../../releases) on the phone and open
    it. Allow installing from this source when Android asks.
-2. Open Yansi. Your Mac appears under **Macs on this network**. Tap **Pair**, then type the code
+2. Open Yansi. Your Mac appears under **On this network**. Tap **Pair**, then type the code
    from **Pair New Device** on the Mac.
 3. In the stream, tap the **• • •** handle at the top for the toolbar: Keyboard, Copy, Paste,
    Touch/Trackpad mode, Fit, Stats and disconnect. A Bluetooth or USB keyboard and mouse work too.
+
+## Remote access
+
+Remote access is on by default. It uses [iroh](https://iroh.computer), an open-source
+peer-to-peer QUIC library:
+
+1. The Mac gets a **Remote ID** (shown in the host window under *Remote access*, with a Copy
+   button). The ID is a public key; it is not a secret, and it is useless without pairing.
+2. Pair a device once at home. The client stores the Mac's Remote ID automatically. You can also
+   pair from far away: type the Remote ID under *Add a Mac* and the pairing code from the Mac.
+3. Away from home, click **Connect** as usual. The client tries the local network first and then
+   the internet. The stream window and the stats show the path: *local network*,
+   *internet, direct* or *internet, relay*.
+
+Both sides first meet through a public relay run by the iroh project (n0), then punch a direct
+path through the two routers. Most home and mobile networks allow the direct path; then speed
+and latency depend only on your two internet connections. If a direct path is impossible
+(some strict corporate or carrier networks), traffic stays on the relay. The public relays are
+free and **slow (about 1 Mbit/s)**, so Yansi lowers the bitrate to fit and shows a warning: it
+is good for office work, not for video. Bitrate adapts on its own on every internet path
+(*Internet bitrate* in the client settings is the upper limit).
+
+For a fast relay you can run your own: `cargo install iroh-relay`, run it on any server with a
+public address, and put its URL (for example `https://relay.example.com`) into *Relay URL* on
+the Mac and on every client. Leave the field empty to use the public relays.
 
 ## Usage
 
@@ -165,6 +203,8 @@ latency (capture to display), decode time, frames rebuilt by FEC and frames lost
 | Setting | Default | Meaning |
 |---|---|---|
 | Bitrate | 40 Mbit/s | Higher is sharper. Can also be changed live from the menu |
+| Internet bitrate | 12 Mbit/s | Upper limit away from home; the real bitrate adapts to the path |
+| Relay URL | empty | Your own iroh relay; empty uses the public relays |
 | Frame rate | 60 | 30, 60 or 120 fps |
 | Loss protection | 10 % | Extra error-correction packets. Raise to 20–30 on a noisy network |
 | Ctrl works as Cmd | on (Windows) | Ctrl+C/V/Z… act as Cmd on the Mac |
@@ -193,6 +233,8 @@ yansi-host dump <file.h264> --seconds 5   # capture + encode test, no network
 - Put the Mac on Ethernet if you can. Then only one Wi-Fi hop is left.
 - Use 5 GHz or 6 GHz Wi-Fi, and stay close to the access point.
 - If the menu shows *lost* frames, raise *Loss protection*. If you see stutter, lower the bitrate.
+- Away from home, *internet, relay* in the stats means no direct path was found. Try another
+  network (mobile data often works), or run your own relay.
 - Decode time above about 8 ms on Windows means the CPU decoder is the bottleneck. Lower the
   bitrate or the host *Resolution* (hardware decoding is on the roadmap).
 
@@ -220,6 +262,8 @@ cargo test -p proto
 
 Debug aid: `yansi 127.0.0.1 --drop-pct 5` simulates 5 % packet loss on loopback.
 `yansi-host dump out.h264` checks capture and encoding without a network.
+Remote-path testing on one machine: `YANSI_NO_LAN=1` skips the local network,
+`YANSI_RELAY_ONLY=1` forces the relay, `YANSI_DEBUG=1` prints bitrate-control stats.
 
 ## Uninstall
 
@@ -241,5 +285,6 @@ Then remove *Yansi Host* from Screen Recording and Accessibility in System Setti
 
 Yansi is MIT licensed (see [LICENSE](LICENSE)). The client binaries include
 [OpenH264](https://github.com/cisco/openh264) (BSD-2-Clause), compiled from source.
+Remote access uses [iroh](https://github.com/n0-computer/iroh) (MIT/Apache-2.0).
 Cisco's H.264 patent license covers only Cisco-distributed OpenH264 binaries, not this build.
 Check whether H.264 patent licensing applies to how you use it.

@@ -139,6 +139,8 @@ pub struct App {
     /// Windows keyboard hook installed / currently routing keys to the Mac.
     hook_ok: bool,
     hook_on: Option<(bool, bool)>,
+    /// Mouse buttons currently held over the stream (drag in progress).
+    buttons_held: u8,
 }
 
 impl App {
@@ -202,10 +204,13 @@ impl App {
             fec_pct: s.fec_pct,
             view_only: s.view_only,
             drop_pct: self.args.drop_pct,
+            remote_kbps: s.remote_mbps.max(1) * 1000,
+            relay: s.relay_url.clone(),
         };
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
-            let r = net::connect(&h.addr, &key, &h.device_id(), &opts).map_err(|e| format!("{e:#}"));
+            let t = net::Target { lan: &h.addr, remote_id: &h.remote_id, relay: &opts.relay };
+            let r = net::connect(&t, &key, &h.device_id(), &opts).map_err(|e| format!("{e:#}"));
             let _ = proxy.send_event(UserEvent::Connected(sid, r));
         });
         self.redraw();
@@ -219,15 +224,19 @@ impl App {
         p.busy = true;
         p.error = None;
         let (addr, code, name) = (p.addr.clone(), p.code.clone(), config::device_name());
+        let relay = self.cfg.settings.relay_url.clone();
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
-            let r = net::pair(&addr, &code, &name)
+            let t = net::Target { lan: &addr, remote_id: "", relay: &relay };
+            let rid = if clientcore::remote::is_remote_id(&addr) { addr.trim().to_lowercase() } else { String::new() };
+            let r = net::pair(&t, &code, &name)
                 .map(|(sa, p)| SavedHost {
                     name: p.host_name,
-                    addr: sa.to_string(),
+                    addr: sa.map(|a| a.to_string()).unwrap_or_default(),
                     device_id: proto::pair::hex(&p.device_id),
                     key: proto::pair::hex(&p.key),
                     last_used: 0,
+                    remote_id: rid,
                 })
                 .map_err(|e| {
                     let t = format!("{e:#}");
@@ -254,6 +263,7 @@ impl App {
         }
         self.menu_open = false;
         self.mods_down = [false; 3];
+        self.buttons_held = 0;
         if let Some(r) = &mut self.renderer {
             r.clear_video();
             r.window.set_title("Yansi");
@@ -290,6 +300,7 @@ impl App {
             }
         }
         self.mods_down = [false; 3];
+        self.buttons_held = 0;
         self.redraw();
     }
 
@@ -340,6 +351,18 @@ impl App {
         if secs < 1.0 {
             return;
         }
+        // Remember how to reach this Mac from anywhere.
+        let rid = s.conn.remote_id.lock().unwrap().clone();
+        if let Some(rid) = rid {
+            let name = s.name.clone();
+            if let Some(h) = self.cfg.hosts.iter_mut().find(|h| h.name == name) {
+                if h.remote_id != rid {
+                    h.remote_id = rid;
+                    self.cfg.save();
+                }
+            }
+        }
+        let Some(s) = &self.session else { return };
         let st = &s.conn.stats;
         let rx = st.rx_bytes.load(Ordering::Relaxed);
         let lost = st.frames_lost.load(Ordering::Relaxed);
@@ -355,8 +378,8 @@ impl App {
             fec: fec - self.last_fec,
         };
         let title = format!(
-            "Yansi - {}  {}x{}  {:.0} fps  {:.1} Mbit/s  rtt {:.1} ms",
-            s.name, s.conn.width, s.conn.height, self.live.fps, self.live.mbps, self.live.rtt_ms
+            "Yansi - {}  {}x{}  {:.0} fps  {:.1} Mbit/s  rtt {:.1} ms  ({})",
+            s.name, s.conn.width, s.conn.height, self.live.fps, self.live.mbps, self.live.rtt_ms, s.conn.path_label()
         );
         if let Some(r) = &self.renderer {
             r.window.set_title(&title);
@@ -418,6 +441,9 @@ impl App {
                 let ny = (position.y as f32 - y) / h;
                 if (0.0..=1.0).contains(&nx) && (0.0..=1.0).contains(&ny) {
                     self.send(Msg::MouseMove { x: nx, y: ny });
+                } else if self.buttons_held > 0 {
+                    // Dragging past the picture edge: keep following at the edge.
+                    self.send(Msg::MouseMove { x: nx.clamp(0.0, 1.0), y: ny.clamp(0.0, 1.0) });
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
@@ -429,10 +455,16 @@ impl App {
                     MouseButton::Forward => BTN_FORWARD,
                     _ => return,
                 };
-                self.send(Msg::MouseButton { button: b, down: *state == ElementState::Pressed });
+                let down = *state == ElementState::Pressed;
+                self.buttons_held = if down { self.buttons_held.saturating_add(1) } else { self.buttons_held.saturating_sub(1) };
+                self.send(Msg::MouseButton { button: b, down });
             }
             WindowEvent::MouseWheel { delta, .. } => match delta {
-                MouseScrollDelta::LineDelta(x, y) => self.send(Msg::Scroll { dx: *x, dy: *y, pixels: false }),
+                // A Windows wheel notch scrolls 3 lines; on the Mac one line event is one line.
+                MouseScrollDelta::LineDelta(x, y) => {
+                    let k = if cfg!(windows) { 3.0 } else { 1.0 };
+                    self.send(Msg::Scroll { dx: *x * k, dy: *y * k, pixels: false })
+                }
                 MouseScrollDelta::PixelDelta(p) => self.send(Msg::Scroll { dx: p.x as f32, dy: p.y as f32, pixels: true }),
             },
             WindowEvent::KeyboardInput { event, .. } => {
@@ -864,6 +896,7 @@ fn run() -> Result<()> {
                 device_id: proto::pair::hex(&[0u8; 16]),
                 key: proto::pair::hex(&key),
                 last_used: 0,
+                remote_id: String::new(),
             });
         } else if let Some(saved) = cfg.hosts.iter().find(|x| x.name.eq_ignore_ascii_case(h) || x.addr == *h) {
             initial_connect = Some(saved.clone());
@@ -905,6 +938,7 @@ fn run() -> Result<()> {
         mods_down: [false; 3],
         hook_ok: false,
         hook_on: None,
+        buttons_held: 0,
     };
     if let Some(h) = initial_connect {
         app.start_connect(h);

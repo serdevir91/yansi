@@ -17,12 +17,11 @@ import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
-import android.widget.Button
-import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
+import android.widget.Switch
 import android.widget.TextView
 import org.json.JSONArray
 import org.json.JSONObject
@@ -37,14 +36,19 @@ class MainActivity : Activity() {
     private var discovering = false
     private var banner: Pair<String, Boolean>? = null
     private var update: Pair<String, String>? = null // (version, url)
+    private var helpOpen = false
 
     companion object {
-        const val BG = 0xFF15171C.toInt()
-        const val CARD = 0xFF1F2229.toInt()
+        const val BG = 0xFF0F1115.toInt()
+        const val CARD = 0xFF1A1D24.toInt()
+        const val CARD_HI = 0xFF232731.toInt()
+        const val LINE = 0xFF2C313C.toInt()
         const val ACCENT = 0xFF4C8DFF.toInt()
-        const val DIM = 0xFF9AA1AD.toInt()
+        const val TEXT = 0xFFF1F3F7.toInt()
+        const val DIM = 0xFF98A0AE.toInt()
         const val OK = 0xFF3DD68C.toInt()
-        const val BAD = 0xFFFF5C5C.toInt()
+        const val WARN = 0xFFFFB547.toInt()
+        const val BAD = 0xFFFF6464.toInt()
     }
 
     private fun dp(v: Float) = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, resources.displayMetrics).toInt()
@@ -54,7 +58,7 @@ class MainActivity : Activity() {
         store = Store(this)
         window.statusBarColor = BG
         window.navigationBarColor = BG
-        list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(18f), dp(18f), dp(18f), dp(24f)) }
+        list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20f), dp(20f), dp(20f), dp(32f)) }
         val scroll = ScrollView(this).apply { setBackgroundColor(BG); addView(list); fitsSystemWindows = true }
         setContentView(scroll)
         render()
@@ -63,6 +67,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        render()
         discover()
     }
 
@@ -70,29 +75,50 @@ class MainActivity : Activity() {
         Settings.Global.getString(contentResolver, "device_name")?.takeIf { it.isNotBlank() } ?: "${Build.MANUFACTURER} ${Build.MODEL}"
 
     // ---- UI helpers ----
-    private fun text(s: String, size: Float = 15f, color: Int = Color.WHITE, bold: Boolean = false) = TextView(this).apply {
-        text = s; textSize = size; setTextColor(color); if (bold) typeface = Typeface.DEFAULT_BOLD
+    private fun text(s: String, size: Float = 15f, color: Int = TEXT, bold: Boolean = false) = TextView(this).apply {
+        text = s; textSize = size; setTextColor(color); if (bold) typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        setLineSpacing(0f, 1.15f)
     }
 
-    private fun card(): LinearLayout = LinearLayout(this).apply {
+    private fun rounded(color: Int, radius: Float, stroke: Int = 0) = GradientDrawable().apply {
+        cornerRadius = dp(radius).toFloat(); setColor(color); if (stroke != 0) setStroke(dp(1f), stroke)
+    }
+
+    private fun card(top: Float = 10f): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
-        setPadding(dp(14f), dp(12f), dp(14f), dp(12f))
-        background = GradientDrawable().apply { cornerRadius = dp(12f).toFloat(); setColor(CARD) }
-        layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8f) }
+        setPadding(dp(16f), dp(14f), dp(16f), dp(14f))
+        background = rounded(CARD, 16f, LINE)
+        layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(top) }
     }
 
-    private fun button(label: String, primary: Boolean = false, color: Int = Color.WHITE, onClick: () -> Unit) = Button(this).apply {
-        text = label; isAllCaps = false; textSize = 14f
+    private fun button(label: String, primary: Boolean = false, color: Int = TEXT, onClick: () -> Unit) = TextView(this).apply {
+        text = label; textSize = 14f; gravity = Gravity.CENTER
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         setTextColor(if (primary) Color.WHITE else color)
-        background = GradientDrawable().apply { cornerRadius = dp(8f).toFloat(); setColor(if (primary) ACCENT else 0xFF2A2E37.toInt()) }
-        minHeight = dp(38f); minimumHeight = dp(38f)
-        setPadding(dp(14f), 0, dp(14f), 0)
+        background = if (primary) rounded(ACCENT, 12f) else rounded(CARD_HI, 12f)
+        setPadding(dp(18f), 0, dp(18f), 0)
+        isClickable = true; isFocusable = true
         setOnClickListener { onClick() }
-        layoutParams = LinearLayout.LayoutParams(-2, dp(38f)).apply { marginStart = dp(8f) }
+        layoutParams = LinearLayout.LayoutParams(-2, dp(42f)).apply { marginStart = dp(8f) }
     }
 
-    private fun section(s: String) {
-        list.addView(text(s, 16f, bold = true).apply { setPadding(0, dp(18f), 0, dp(2f)) })
+    /** Small coloured label: "On this network", "Anywhere", ... */
+    private fun pill(label: String, color: Int) = TextView(this).apply {
+        text = label; textSize = 11.5f; setTextColor(color)
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        background = rounded((color and 0x00FFFFFF) or 0x26000000, 20f)
+        setPadding(dp(9f), dp(3f), dp(9f), dp(3f))
+        layoutParams = LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(6f); topMargin = dp(6f) }
+    }
+
+    private fun section(s: String, right: View? = null) {
+        val t = text(s.uppercase(), 12f, DIM, bold = true).apply { letterSpacing = 0.08f }
+        list.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(4f), dp(24f), 0, dp(2f))
+            addView(t, LinearLayout.LayoutParams(0, -2, 1f))
+            right?.let { addView(it) }
+        })
     }
 
     private fun row(left: View, vararg right: View): LinearLayout = LinearLayout(this).apply {
@@ -102,80 +128,112 @@ class MainActivity : Activity() {
         for (r in right) addView(r)
     }
 
+    private fun column(vararg v: View) = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; v.forEach { addView(it) } }
+
+    private fun logo() = TextView(this).apply {
+        text = "Y"; textSize = 22f; setTextColor(Color.WHITE); gravity = Gravity.CENTER
+        typeface = Typeface.DEFAULT_BOLD
+        background = GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(0xFF6AA2FF.toInt(), 0xFF3A5BD9.toInt())).apply { cornerRadius = dp(14f).toFloat() }
+        layoutParams = LinearLayout.LayoutParams(dp(46f), dp(46f)).apply { marginEnd = dp(14f) }
+    }
+
     private fun render() {
         list.removeAllViews()
-        list.addView(row(LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            addView(text("Yansi", 28f, bold = true))
-            addView(text("control your Mac from here", 13f, DIM))
-        }, button("Settings") { settingsDialog() }))
+        list.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            addView(logo())
+            addView(column(text("Yansi", 26f, bold = true), text("Your Mac, on this phone", 13f, DIM)), LinearLayout.LayoutParams(0, -2, 1f))
+            addView(button("Settings") { settingsDialog() })
+        })
         update?.let { (v, url) ->
-            list.addView(card().apply {
-                addView(row(text("Yansi $v is available.", 14f), button("Download", true) {
-                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-                }))
+            list.addView(card(16f).apply {
+                background = rounded(0xFF1B2A45.toInt(), 16f, 0xFF2E4A7A.toInt())
+                addView(row(column(text("Update available", 15f, bold = true), text("Yansi $v", 13f, DIM)),
+                    button("Download", true) { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }))
             })
         }
         banner?.let { (msg, err) ->
-            list.addView(card().apply {
-                background = GradientDrawable().apply { cornerRadius = dp(12f).toFloat(); setColor(if (err) 0x40FF5C5C else 0x403DD68C) }
-                addView(text(msg, 14f))
+            list.addView(card(16f).apply {
+                background = rounded(if (err) 0xFF3A1E22.toInt() else 0xFF17352A.toInt(), 16f, if (err) 0xFF6B2C33.toInt() else 0xFF26604A.toInt())
+                addView(text(msg, 14f, if (err) 0xFFFFC2C2.toInt() else 0xFFB9F5D8.toInt()))
                 setOnClickListener { banner = null; render() }
             })
         }
 
         section("Your Macs")
-        val hosts = store.hosts()
-        if (hosts.isEmpty()) list.addView(card().apply { addView(text("No Macs yet. Pair one from the list below.", 14f, DIM)) })
+        val hosts = store.hosts().sortedByDescending { it.lastUsed }
+        if (hosts.isEmpty()) list.addView(card().apply {
+            addView(text("No Mac paired yet", 16f, bold = true))
+            addView(text("Install Yansi Host on your Mac, then pair it from the list below.", 13f, DIM).apply { setPadding(0, dp(4f), 0, 0) })
+        })
         for (h in hosts) {
-            val online = discovered.any { it.second == h.name || it.first.substringBefore(':') == h.addr.substringBefore(':') }
+            val here = discovered.any { it.second == h.name || (h.addr.isNotEmpty() && it.first.substringBefore(':') == h.addr.substringBefore(':')) }
             list.addView(card().apply {
-                addView(row(LinearLayout(this@MainActivity).apply {
-                    orientation = LinearLayout.VERTICAL
-                    addView(text(h.name, 17f, bold = true))
-                    addView(text(h.addr + if (online) "   online" else "", 12f, if (online) OK else DIM))
-                }, button("Forget") { confirmForget(h) }, button("Connect", true) { connect(h) }))
+                val pills = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    if (here) addView(pill("On this network", OK))
+                    if (h.remoteId.isNotEmpty()) addView(pill("Anywhere", ACCENT))
+                    else if (!here) addView(pill("Not found here", DIM))
+                }
+                addView(row(column(text(h.name, 18f, bold = true), pills),
+                    button("Connect", true) { connect(h) }))
+                addView(row(text(if (h.remoteId.isNotEmpty()) "Works at home and away" else "Connect once at home to enable access from anywhere", 12f, DIM),
+                    TextView(this@MainActivity).apply {
+                        text = "Forget"; textSize = 13f; setTextColor(DIM); setPadding(dp(12f), dp(10f), dp(4f), dp(4f))
+                        setOnClickListener { confirmForget(h) }
+                    }).apply { setPadding(0, dp(8f), 0, 0) })
             })
         }
 
-        list.addView(row(text("Macs on this network", 16f, bold = true).apply { setPadding(0, dp(18f), 0, dp(2f)) },
-            button(if (discovering) "Searching..." else "Refresh") { discover() }))
-        val fresh = discovered.filter { d -> hosts.none { it.name == d.second || it.addr.substringBefore(':') == d.first.substringBefore(':') } }
+        section("On this network", TextView(this).apply {
+            text = if (discovering) "Searching..." else "Refresh"; textSize = 13f; setTextColor(ACCENT)
+            setPadding(dp(12f), dp(6f), dp(6f), dp(6f)); setOnClickListener { discover() }
+        })
+        val fresh = discovered.filter { d -> hosts.none { it.name == d.second || (it.addr.isNotEmpty() && it.addr.substringBefore(':') == d.first.substringBefore(':')) } }
         if (fresh.isEmpty()) {
             val msg = when {
                 discovering -> "Looking for Macs running Yansi Host..."
-                discovered.isEmpty() -> "No Mac found. Is Yansi Host running on the Mac, on the same Wi-Fi?"
-                else -> "All Macs found here are already paired."
+                discovered.isEmpty() -> "No Mac found. Is Yansi Host running on a Mac on this Wi-Fi?"
+                else -> "Every Mac found here is already paired."
             }
             list.addView(card().apply { addView(text(msg, 14f, DIM)) })
         }
         for ((addr, name) in fresh) {
             list.addView(card().apply {
-                addView(row(LinearLayout(this@MainActivity).apply {
-                    orientation = LinearLayout.VERTICAL
-                    addView(text(name, 16f, bold = true))
-                    addView(text(addr.substringBefore(':'), 12f, DIM))
-                }, button("Pair", true) { pairDialog(name, addr) }))
+                addView(row(column(text(name, 17f, bold = true), text(addr.substringBefore(':'), 12f, DIM)),
+                    button("Pair", true) { pairDialog(name, addr) }))
             })
         }
 
-        section("Add a Mac by address")
+        section("Add a Mac")
         val edit = EditText(this).apply {
-            hint = "192.168.1.20"; setTextColor(Color.WHITE); setHintTextColor(DIM)
+            hint = "IP address or Remote ID"; setTextColor(TEXT); setHintTextColor(DIM); textSize = 15f
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            background = rounded(BG, 12f, LINE); setPadding(dp(12f), dp(10f), dp(12f), dp(10f))
         }
         list.addView(card().apply {
-            addView(row(edit, button("Pair") { val a = edit.text.toString().trim(); if (a.isNotEmpty()) pairDialog(a, a) }))
-            addView(text("Use this when the Mac is not found automatically.", 12f, DIM))
+            addView(row(edit, button("Pair") {
+                val a = edit.text.toString().trim()
+                if (a.isNotEmpty()) pairDialog(if (isRemoteId(a)) "your Mac" else a, a)
+            }))
+            addView(text("Use the IP address when the Mac is not found automatically. Away from home, use the Remote ID shown in Yansi Host under Remote access.", 12f, DIM).apply { setPadding(0, dp(8f), 0, 0) })
         })
 
-        section("How to use")
-        list.addView(card().apply {
-            addView(text(
-                "Touch mode: tap = click, long press = right click, drag = drag, two fingers = scroll, " +
-                "two-finger tap = right click, pinch = zoom.\n" +
-                "Trackpad mode: move the cursor like a laptop touchpad, tap to click, tap then drag to drag.\n" +
-                "The • • • handle at the top opens the toolbar: keyboard, copy, paste, mode, stats, disconnect.", 13f, DIM))
+        section("How to use", TextView(this).apply {
+            text = if (helpOpen) "Hide" else "Show"; textSize = 13f; setTextColor(ACCENT)
+            setPadding(dp(12f), dp(6f), dp(6f), dp(6f)); setOnClickListener { helpOpen = !helpOpen; render() }
+        })
+        if (helpOpen) list.addView(card().apply {
+            for ((t, d) in listOf(
+                "Touch mode" to "Tap = click. Double-tap = double-click. Touch, hold, then move = drag (long hold without moving = right click). Two fingers = scroll (flick to keep scrolling), two-finger tap = right click, pinch = zoom.",
+                "Trackpad mode" to "Slide to move the pointer like a laptop touchpad. Tap = click, tap then slide = drag.",
+                "Toolbar" to "Tap the handle at the top: keyboard, copy, paste, mode, fit, stats, disconnect.",
+                "Copy and paste" to "Copy on the Mac and paste on the phone, or the other way round. Paste in the toolbar sends the phone clipboard and presses Cmd+V.",
+                "Away from home" to "Paired Macs with the Anywhere label connect over the internet. Yansi tries a direct connection first; if that is not possible it uses a slower relay.",
+            )) {
+                addView(text(t, 14f, bold = true).apply { setPadding(0, dp(6f), 0, dp(2f)) })
+                addView(text(d, 13f, DIM))
+            }
         })
     }
 
@@ -208,31 +266,32 @@ class MainActivity : Activity() {
         h.lastUsed = System.currentTimeMillis() / 1000
         store.upsert(h)
         startActivity(Intent(this, StreamActivity::class.java)
-            .putExtra("addr", h.addr).putExtra("key", h.key).putExtra("deviceId", h.deviceId).putExtra("name", h.name))
+            .putExtra("addr", h.addr).putExtra("remoteId", h.remoteId).putExtra("key", h.key)
+            .putExtra("deviceId", h.deviceId).putExtra("name", h.name))
     }
 
     private fun confirmForget(h: SavedHost) {
         AlertDialog.Builder(this)
             .setTitle("Forget ${h.name}?")
-            .setMessage("You will need to pair again to connect.")
+            .setMessage("You will need to pair again to connect. You can also remove this phone in Yansi Host on the Mac.")
             .setPositiveButton("Forget") { _, _ -> store.saveHosts(store.hosts().filter { it.name != h.name }); render() }
             .setNegativeButton("Keep", null)
             .show()
     }
 
     private fun pairDialog(name: String, addr: String) {
-        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(22f), dp(8f), dp(22f), 0) }
-        box.addView(text("1. On the Mac, click the Yansi icon in the menu bar and choose Pair New Device.\n2. Type the 6-digit code it shows:", 14f))
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(24f), dp(12f), dp(24f), 0) }
+        box.addView(text("On the Mac, click the Yansi icon in the menu bar and choose Pair New Device. Type the 6-digit code it shows.", 14f))
         val code = EditText(this).apply {
             inputType = InputType.TYPE_CLASS_NUMBER
             filters = arrayOf(InputFilter.LengthFilter(6))
-            textSize = 30f; gravity = Gravity.CENTER; typeface = Typeface.MONOSPACE; hint = "000000"
-            setTextColor(Color.WHITE); setHintTextColor(DIM)
+            textSize = 32f; gravity = Gravity.CENTER; typeface = Typeface.MONOSPACE; hint = "000000"; letterSpacing = 0.25f
+            setTextColor(TEXT); setHintTextColor(0xFF4A505C.toInt())
         }
         box.addView(code)
         val status = text("", 13f, BAD)
         box.addView(status)
-        val dlg = AlertDialog.Builder(this)
+        val dlg = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
             .setTitle("Pair with $name")
             .setView(box)
             .setPositiveButton("Pair", null)
@@ -244,9 +303,9 @@ class MainActivity : Activity() {
                 val c = code.text.toString()
                 if (c.length != 6) { status.text = "The code has 6 digits."; return@setOnClickListener }
                 ok.isEnabled = false
-                status.setTextColor(DIM); status.text = "Pairing..."
+                status.setTextColor(DIM); status.text = if (isRemoteId(addr)) "Pairing over the internet..." else "Pairing..."
                 Thread {
-                    val r = JSONObject(Native.pair(addr, c, deviceName()))
+                    val r = JSONObject(Native.pair(addr, c, deviceName(), store.relayUrl))
                     ui.post {
                         if (r.has("error")) {
                             ok.isEnabled = true
@@ -257,7 +316,8 @@ class MainActivity : Activity() {
                             code.setText("")
                         } else {
                             dlg.dismiss()
-                            val h = SavedHost(r.getString("name"), r.getString("addr"), r.getString("deviceId"), r.getString("key"))
+                            val h = SavedHost(r.getString("name"), r.getString("addr"), r.getString("deviceId"), r.getString("key"),
+                                remoteId = r.optString("remoteId", ""))
                             store.upsert(h)
                             banner = Pair("Paired with ${h.name}.", false)
                             render()
@@ -273,7 +333,8 @@ class MainActivity : Activity() {
     }
 
     private fun settingsDialog() {
-        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(22f), dp(8f), dp(22f), 0) }
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(24f), dp(4f), dp(24f), dp(8f)) }
+        fun head(s: String) = box.addView(text(s.uppercase(), 12f, DIM, bold = true).apply { letterSpacing = 0.08f; setPadding(0, dp(18f), 0, dp(4f)) })
         fun slider(label: String, min: Int, max: Int, value: Int, unit: String, set: (Int) -> Unit) {
             val t = text("$label: $value$unit", 14f)
             box.addView(t)
@@ -286,21 +347,31 @@ class MainActivity : Activity() {
                 })
             })
         }
-        slider("Bitrate", 5, 80, store.bitrateMbps, " Mbit/s") { store.bitrateMbps = it }
+        fun toggle(label: String, value: Boolean, set: (Boolean) -> Unit) = box.addView(Switch(this).apply {
+            text = label; textSize = 14f; setTextColor(TEXT); isChecked = value
+            setPadding(0, dp(8f), 0, dp(8f))
+            setOnCheckedChangeListener { _, c -> set(c) }
+        })
+        head("Picture")
+        slider("Bitrate on Wi-Fi", 5, 80, store.bitrateMbps, " Mbit/s") { store.bitrateMbps = it }
         slider("Frame rate", 30, 120, store.fps, " fps") { store.fps = it }
         slider("Loss protection", 0, 50, store.fec, " %") { store.fec = it }
-        box.addView(CheckBox(this).apply {
-            text = "Trackpad mode (instead of touchscreen)"; setTextColor(Color.WHITE); isChecked = store.trackpad
-            setOnCheckedChangeListener { _, c -> store.trackpad = c }
-        })
-        box.addView(CheckBox(this).apply {
-            text = "Share copied text with the Mac"; setTextColor(Color.WHITE); isChecked = store.shareClipboard
-            setOnCheckedChangeListener { _, c -> store.shareClipboard = c }
-        })
-        box.addView(text("This phone: ${deviceName()}\nYansi ${packageManager.getPackageInfo(packageName, 0).versionName}", 12f, DIM))
-        AlertDialog.Builder(this).setTitle("Settings").setView(ScrollView(this).apply { addView(box) })
-            .setPositiveButton("Done", null)
-            .setNeutralButton("Check for updates") { _, _ -> checkUpdate(manual = true) }
+        head("Away from home")
+        slider("Bitrate over the internet", 1, 40, store.remoteMbps, " Mbit/s") { store.remoteMbps = it }
+        box.addView(text("Lowered automatically when the connection is weak.", 12f, DIM))
+        val relay = EditText(this).apply {
+            hint = "Own relay URL (optional)"; setText(store.relayUrl); textSize = 14f
+            setTextColor(TEXT); setHintTextColor(DIM); inputType = InputType.TYPE_TEXT_VARIATION_URI
+        }
+        box.addView(relay)
+        head("Control")
+        toggle("Trackpad mode (instead of touchscreen)", store.trackpad) { store.trackpad = it }
+        toggle("Share copied text with the Mac", store.shareClipboard) { store.shareClipboard = it }
+        head("About")
+        box.addView(text("This phone: ${deviceName()}\nYansi ${packageManager.getPackageInfo(packageName, 0).versionName}", 13f, DIM))
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Settings").setView(ScrollView(this).apply { addView(box) })
+            .setPositiveButton("Done") { _, _ -> store.relayUrl = relay.text.toString() }
+            .setNeutralButton("Check for updates") { _, _ -> store.relayUrl = relay.text.toString(); checkUpdate(manual = true) }
             .show()
     }
 

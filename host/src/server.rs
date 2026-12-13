@@ -248,10 +248,13 @@ fn session(sh: Arc<Shared>, mut stream: TcpStream) -> Result<()> {
             bail!("auth failed");
         }
     };
-    let Msg::Hello { bitrate_kbps, fps, fec_pct, view_only } = hello else { unreachable!() };
+    let Msg::Hello { bitrate_kbps, fps, fec_pct, view_only, shard } = hello else { unreachable!() };
+    let shard = fec::shard_size(shard);
+    // Sessions bridged from the internet (see remote.rs) arrive from loopback.
+    let remote = crate::remote::label_for(peer);
     pending.release();
     let fps = fps.clamp(10, 240) as u32;
-    let bitrate_kbps = bitrate_kbps.clamp(1000, 500_000);
+    let bitrate_kbps = bitrate_kbps.clamp(300, 500_000);
     let fec_pct = fec_pct.min(100);
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     let writer = Arc::new(Mutex::new(SealedWriter::new(stream.try_clone()?, keys.host_to_client.clone())));
@@ -287,12 +290,19 @@ fn session(sh: Arc<Shared>, mut stream: TcpStream) -> Result<()> {
         if view_only { " view-only" } else { "" }
     ));
     writer.lock().unwrap().send(&Msg::Welcome { width: width as u16, height: height as u16, udp_port: sh.port, session: id }.encode())?;
+    // Tell the client how to reach this Mac from anywhere.
+    let remote_id = sh.state.status.lock().unwrap().remote.id.clone();
+    if set.remote_access {
+        if let Some(rid) = remote_id {
+            writer.lock().unwrap().send(&Msg::RemoteInfo { id: rid }.encode())?;
+        }
+    }
 
     sh.state.touch_device(&hs.device_id);
     sh.state.status.lock().unwrap().session = Some(SessionInfo {
         id,
         device: device_name.clone(),
-        peer: peer.ip().to_string(),
+        peer: remote.clone().unwrap_or_else(|| peer.ip().to_string()),
         width,
         height,
         fps,
@@ -300,7 +310,9 @@ fn session(sh: Arc<Shared>, mut stream: TcpStream) -> Result<()> {
     });
     sh.state.notify();
     let _awake = Caffeinate::start();
-    let opts = StreamOpts { display_id, width, height, fps, bitrate_kbps, fec_pct, view_only, show_cursor: set.show_cursor, pace_mbps: set.pace_mbps };
+    // Internet paths: pace close to the bitrate instead of LAN line rate.
+    let pace_mbps = if remote.is_some() && set.pace_mbps == 0 { (bitrate_kbps / 1000 * 2).max(8) } else { set.pace_mbps };
+    let opts = StreamOpts { display_id, width, height, fps, bitrate_kbps, fec_pct, view_only, show_cursor: set.show_cursor, pace_mbps, shard };
     let result = stream_session(&sh, id, &mut reader, &writer, opts, keyframe, keys.host_to_client.clone());
     {
         let mut st = sh.state.status.lock().unwrap();
@@ -334,6 +346,7 @@ struct StreamOpts {
     view_only: bool,
     show_cursor: bool,
     pace_mbps: u32,
+    shard: usize,
 }
 
 fn pair_session(sh: &Arc<Shared>, mut stream: TcpStream, peer: SocketAddr) -> Result<()> {
@@ -368,7 +381,7 @@ fn stream_session(
     keyframe: Arc<AtomicBool>,
     h2c: ChaCha20Poly1305,
 ) -> Result<()> {
-    let StreamOpts { display_id, width, height, fps, bitrate_kbps, fec_pct, view_only, show_cursor, pace_mbps } = o;
+    let StreamOpts { display_id, width, height, fps, bitrate_kbps, fec_pct, view_only, show_cursor, pace_mbps, shard } = o;
     let (tx, rx) = mpsc::channel::<vt::EncodedFrame>();
     let encoder = Arc::new(vt::Encoder::new(width, height, fps, bitrate_kbps * 1000, tx)?);
     let stop = Arc::new(AtomicBool::new(false));
@@ -379,7 +392,7 @@ fn stream_session(
         let sh = sh.clone();
         let bitrate = bitrate.clone();
         let cipher = h2c.clone();
-        std::thread::spawn(move || send_loop(sh, id, rx, cipher, fec_pct, bitrate, pace_mbps))
+        std::thread::spawn(move || send_loop(sh, id, rx, cipher, fec_pct, bitrate, pace_mbps, shard))
     };
 
     let last_pb: Arc<Mutex<Option<Retained>>> = Arc::new(Mutex::new(None));
@@ -475,7 +488,7 @@ fn stream_session(
             }
             Msg::RequestKeyframe => keyframe.store(true, Ordering::SeqCst),
             Msg::SetBitrate { kbps } => {
-                let kbps = kbps.clamp(1000, 500_000);
+                let kbps = kbps.clamp(300, 500_000);
                 bitrate.store(kbps, Ordering::SeqCst);
                 encoder.set_bitrate(kbps * 1000);
                 log(format!("bitrate -> {:.1} Mbps", kbps as f32 / 1000.0));
@@ -516,6 +529,7 @@ fn send_loop(
     fec_pct: u8,
     bitrate_kbps: Arc<AtomicU32>,
     pace_mbps: u32,
+    shard: usize,
 ) {
     let mut rs = RsCache::default();
     let mut counter: u64 = 0;
@@ -531,7 +545,7 @@ fn send_loop(
         frame_id = frame_id.wrapping_add(1);
         st_enc_us += proto::now_us().saturating_sub(f.capture_us);
         let flags = if f.keyframe { fec::FLAG_KEYFRAME } else { 0 };
-        let pkts = fec::packetize(&mut rs, frame_id, flags, f.capture_us, &f.data, fec_pct);
+        let pkts = fec::packetize(&mut rs, frame_id, flags, f.capture_us, &f.data, fec_pct, shard);
         let pace_bps = match pace_mbps {
             0 => (bitrate_kbps.load(Ordering::Relaxed) as f64 * 1000.0 * 4.0).max(250e6),
             m => m as f64 * 1e6,

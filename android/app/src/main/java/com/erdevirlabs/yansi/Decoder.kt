@@ -19,16 +19,16 @@ class Decoder(private val handle: Long, private val surface: Surface, private va
     private var codec: MediaCodec? = null
     private var buf: ByteBuffer = ByteBuffer.allocateDirect(2 shl 20).order(ByteOrder.nativeOrder())
     private var pts = 0L
-    private val queuedAt = HashMap<Long, Long>()
+    private val queuedAt = java.util.concurrent.ConcurrentHashMap<Long, Long>()
+    private var output: Thread? = null
 
     override fun run() {
         android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY)
-        val info = MediaCodec.BufferInfo()
         while (running) {
             val n = Native.nextFrame(handle, buf, 50)
             when {
                 n == -1 -> { running = false; onClosed(); break }
-                n == -2 -> { drain(info); continue }
+                n == -2 -> continue
                 n < -16 -> { buf = ByteBuffer.allocateDirect(-(n + 16) + 65536).order(ByteOrder.nativeOrder()); continue }
             }
             val key = Native.frameFlags(handle) and 1 != 0
@@ -39,9 +39,9 @@ class Decoder(private val handle: Long, private val surface: Surface, private va
                 if (codec == null) {
                     if (!key) { Native.requestKeyframe(handle); continue }
                     codec = create(data) ?: continue
+                    startOutput(codec!!)
                 }
                 feed(data, key)
-                drain(info)
             } catch (e: Exception) {
                 Log.w("yansi", "decoder error, restarting", e)
                 release()
@@ -102,25 +102,34 @@ class Decoder(private val handle: Long, private val surface: Surface, private va
         c.queueInputBuffer(idx, 0, data.size, pts, if (key) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
     }
 
-    private fun drain(info: MediaCodec.BufferInfo) {
-        val c = codec ?: return
-        while (true) {
-            val idx = c.dequeueOutputBuffer(info, 0)
-            if (idx >= 0) {
-                queuedAt.remove(info.presentationTimeUs)?.let { decodeUsSum += (System.nanoTime() - it) / 1000 }
-                c.releaseOutputBuffer(idx, true)
-                framesShown++
-            } else if (idx == MediaCodec.INFO_TRY_AGAIN_LATER) {
-                break
+    /** Shows each decoded frame the moment it is ready (own thread: no waiting for the next input). */
+    private fun startOutput(c: MediaCodec) {
+        output = Thread({
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY)
+            val info = MediaCodec.BufferInfo()
+            while (running && codec === c) {
+                try {
+                    val idx = c.dequeueOutputBuffer(info, 8_000)
+                    if (idx >= 0) {
+                        queuedAt.remove(info.presentationTimeUs)?.let { decodeUsSum += (System.nanoTime() - it) / 1000 }
+                        c.releaseOutputBuffer(idx, true)
+                        framesShown++
+                    }
+                } catch (_: Exception) {
+                    break
+                }
+                if (queuedAt.size > 120) queuedAt.clear()
             }
-        }
-        if (queuedAt.size > 120) queuedAt.clear()
+        }, "yansi-present").also { it.start() }
     }
 
     private fun release() {
-        try { codec?.stop() } catch (_: Exception) {}
-        try { codec?.release() } catch (_: Exception) {}
+        val c = codec
         codec = null
+        output?.join(200)
+        output = null
+        try { c?.stop() } catch (_: Exception) {}
+        try { c?.release() } catch (_: Exception) {}
     }
 
     companion object {

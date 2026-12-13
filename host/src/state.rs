@@ -45,6 +45,12 @@ pub struct Settings {
     pub discovery: bool,
     /// Share clipboard text with the connected device.
     pub clipboard: bool,
+    /// Accept paired devices from outside the LAN (iroh: hole punching, relay fallback).
+    pub remote_access: bool,
+    /// Own iroh relay URL (empty = the public relays).
+    pub relay_url: String,
+    /// Keep the Mac from sleeping while remote access is on (display may still sleep).
+    pub keep_awake: bool,
 }
 
 impl Default for Settings {
@@ -58,6 +64,9 @@ impl Default for Settings {
             pace_mbps: 0,
             discovery: true,
             clipboard: true,
+            remote_access: true,
+            relay_url: String::new(),
+            keep_awake: true,
         }
     }
 }
@@ -95,8 +104,19 @@ pub struct SessionInfo {
     pub since: Instant,
 }
 
+#[derive(Default, Clone)]
+pub struct RemoteStatus {
+    /// Endpoint id paired devices dial from anywhere.
+    pub id: Option<String>,
+    pub online: bool,
+    /// Home relay in use.
+    pub relay: Option<String>,
+    pub error: Option<String>,
+}
+
 #[derive(Default)]
 pub struct Status {
+    pub remote: RemoteStatus,
     pub listening: Option<String>,
     pub error: Option<String>,
     pub session: Option<SessionInfo>,
