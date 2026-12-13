@@ -17,9 +17,9 @@ android {
         applicationId = "com.erdevirlabs.yansi"
         minSdk = 26
         targetSdk = 36
-        versionCode = 4
-        versionName = "1.0.0"
-        ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
+        versionCode = 5
+        versionName = "1.0.1"
+        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64") }
     }
 
     signingConfigs {
@@ -30,6 +30,10 @@ android {
                 keyAlias = ksProps.getProperty("keyAlias")
                 keyPassword = ksProps.getProperty("keyPassword")
             }
+            // v1 too: some phones' installers reject v2-only APKs as "invalid".
+            enableV1Signing = true
+            enableV2Signing = true
+            enableV3Signing = true
         }
     }
 

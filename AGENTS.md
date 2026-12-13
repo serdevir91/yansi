@@ -30,6 +30,13 @@ Personal/LAN tool, not a store app (no IAP/review/update baseline).
   `keymap.rs` physical key -> macOS kVK codes; `winhook.rs` (Windows) WH_KEYBOARD_LL hook that
   swallows every key while the stream window is focused (Win, Alt+Tab, ...), drops the fake
   LCtrl of AltGr (scan 0x21D), and maps F11 / Ctrl+Alt+Shift+M/F/Q to hotkeys.
+- `client/update.rs` (+ `android/.../Updater.kt`): GitHub latest-release check at startup and
+  in Settings. Windows downloads `*-windows-x64-setup.exe` and runs it `/S /UPDATE` (NSIS
+  `packaging/windows/yansi.nsi`, per-user, no admin, relaunches); Android downloads the APK and
+  installs via PackageInstaller (REQUEST_INSTALL_PACKAGES, result to MainActivity singleTop).
+  Asset names are part of the contract: keep `-windows-x64-setup.exe` and `-android.apk`.
+- Icons: `scripts/make_icons.py` -> `assets/` (yansi.ico embedded by `client/build.rs` via mingw
+  windres; icon-64.rgba = window icon).
 - `android/`: Gradle app (AGP 9.1, no androidx, Kotlin in `app/src/main/java/com/erdevirlabs/yansi`)
   + `android/rust` cdylib `libyansi.so` (JNI `Native.kt`, wraps clientcore). `Decoder.kt`
   MediaCodec (csd from the keyframe SPS/PPS), `StreamActivity.kt` touch/trackpad gestures,
@@ -54,7 +61,7 @@ Personal/LAN tool, not a store app (no IAP/review/update baseline).
   LaunchAgent `com.erdevirlabs.yansi.host`, log `~/Library/Logs/yansi-host.log`).
 - Release artifacts: `scripts/release.sh <version>` -> `dist/release/` (Windows zip + exe, macOS
   host tarball, macOS client, Android APK). Android: `scripts/build_android.sh [debug]`; release
-  signing via gitignored `android/keystore.properties` (keystore + backup in
+  signing (re-signed v1+v2+v3 with apksigner; ABIs arm64, armv7, x86_64) via gitignored `android/keystore.properties` (keystore + backup in
   `~/SigningBackup/yansi`, never in git; losing it means users must reinstall). Needs `brew install mingw-w64 nasm` and the `x86_64-pc-windows-gnu` target.
 - Tests: `cargo test -p proto`. Loopback: `yansi-host pair` prints a code, then
   `target/release/yansi 127.0.0.1 --code <code>`; later `target/release/yansi 127.0.0.1:9300`.

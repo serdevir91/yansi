@@ -59,6 +59,8 @@ pub struct Settings {
     pub remote_mbps: u32,
     /// Own iroh relay URL (empty = public relays).
     pub relay_url: String,
+    /// Look for a new release at startup.
+    pub auto_update: bool,
 }
 
 impl Default for Settings {
@@ -75,6 +77,7 @@ impl Default for Settings {
             share_clipboard: true,
             remote_mbps: 12,
             relay_url: String::new(),
+            auto_update: true,
         }
     }
 }

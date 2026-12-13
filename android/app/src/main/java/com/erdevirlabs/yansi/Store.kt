@@ -34,6 +34,9 @@ class Store(ctx: Context) {
     var shareClipboard: Boolean
         get() = p.getBoolean("clipboard", true)
         set(v) = p.edit().putBoolean("clipboard", v).apply()
+    var autoUpdate: Boolean
+        get() = p.getBoolean("auto_update", true)
+        set(v) = p.edit().putBoolean("auto_update", v).apply()
 
     fun hosts(): MutableList<SavedHost> {
         val arr = JSONArray(p.getString("hosts", "[]"))

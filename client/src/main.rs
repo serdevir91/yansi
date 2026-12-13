@@ -5,6 +5,7 @@ mod config;
 mod keymap;
 mod render;
 mod ui;
+mod update;
 #[cfg(windows)]
 mod winhook;
 
@@ -55,6 +56,8 @@ pub enum UserEvent {
     Connected(u64, std::result::Result<Conn, String>),
     Paired(std::result::Result<SavedHost, String>),
     Discovered(Vec<(SocketAddr, String)>),
+    /// Update checker state changed.
+    Update,
 }
 
 pub struct Session {
@@ -122,6 +125,7 @@ pub struct App {
     pub confirm_forget: Option<usize>,
     pub show_settings: bool,
     pub actions: Vec<Action>,
+    pub updater: update::Updater,
     // streaming overlay
     pub menu_open: bool,
     pub hint_until: Instant,
@@ -531,7 +535,10 @@ impl ApplicationHandler<UserEvent> for App {
         let attrs = Window::default_attributes()
             .with_title("Yansi")
             .with_inner_size(winit::dpi::LogicalSize::new(980.0, 680.0))
-            .with_min_inner_size(winit::dpi::LogicalSize::new(560.0, 420.0));
+            .with_min_inner_size(winit::dpi::LogicalSize::new(560.0, 420.0))
+            .with_window_icon(
+                winit::window::Icon::from_rgba(include_bytes!("../../assets/icon-64.rgba").to_vec(), 64, 64).ok(),
+            );
         let window = Arc::new(el.create_window(attrs).expect("window"));
         match Renderer::new(window.clone(), self.cfg.settings.vsync) {
             Ok(r) => self.renderer = Some(r),
@@ -559,7 +566,7 @@ impl ApplicationHandler<UserEvent> for App {
     fn user_event(&mut self, el: &ActiveEventLoop, ev: UserEvent) {
         let _ = el;
         match ev {
-            UserEvent::Frame => self.redraw(),
+            UserEvent::Frame | UserEvent::Update => self.redraw(),
             UserEvent::Hotkey(h) => match h {
                 Hotkey::Menu => {
                     let open = !self.menu_open;
@@ -904,8 +911,16 @@ fn run() -> Result<()> {
     }
     cfg.settings.fps = cfg.settings.fps.clamp(15, 240);
 
+    let upd_proxy = proxy.clone();
+    let updater = update::Updater::new(move || {
+        let _ = upd_proxy.send_event(UserEvent::Update);
+    });
+    if cfg.settings.auto_update {
+        updater.check(true);
+    }
     let mut app = App {
         cfg,
+        updater,
         args,
         renderer: None,
         egui_ctx,

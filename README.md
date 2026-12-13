@@ -132,10 +132,13 @@ Closing the window keeps Yansi running in the menu bar.
 
 ### 2. Windows (client)
 
-1. Download `yansi-<version>-windows-x64.exe` (or the `.zip`) from [Releases](../../releases).
-2. Double-click it. SmartScreen warns about unsigned programs: choose
-   *More info > Run anyway*. When the firewall asks, allow *Private networks*: the client needs
-   it to find the Mac and to receive the picture.
+1. Download `yansi-<version>-windows-x64-setup.exe` from [Releases](../../releases) and run it.
+   SmartScreen warns about unsigned programs: choose *More info > Run anyway*. The setup needs no
+   admin rights; it installs Yansi for your user with a Start menu and desktop shortcut, and
+   adds it to *Apps > Installed apps* for uninstalling. (A portable `.exe` and `.zip` are there
+   too.)
+2. Start Yansi. When the firewall asks, allow *Private networks*: the client needs it to find
+   the Mac and to receive the picture.
 3. Your Mac appears under **Macs on this network**. Click **Pair**.
 4. On the Mac, click the Yansi icon in the menu bar and choose **Pair New Device**.
    Type the 6-digit code it shows. The client connects right away.
@@ -150,7 +153,8 @@ Use `yansi-<version>-macos-arm64.tar.gz`. It has the same start screen as on Win
 ### Android client
 
 1. Download `yansi-<version>-android.apk` from [Releases](../../releases) on the phone and open
-   it. Allow installing from this source when Android asks.
+   it. Allow installing from this source when Android asks. The APK runs on 64-bit and 32-bit
+   ARM phones and on x86_64 (emulators, some tablets), Android 8.0 or newer.
 2. Open Yansi. Your Mac appears under **On this network**. Tap **Pair**, then type the code
    from **Pair New Device** on the Mac.
 3. In the stream, tap the **• • •** handle at the top for the toolbar: Keyboard, Copy, Paste,
@@ -181,6 +185,19 @@ For a fast relay you can run your own: `cargo install iroh-relay`, run it on any
 public address, and put its URL (for example `https://relay.example.com`) into *Relay URL* on
 the Mac and on every client. Leave the field empty to use the public relays.
 
+## Updates
+
+The Windows and Android apps look for a new release on GitHub when they start (switch this
+off in Settings > Updates; *Check for updates* is there too). Nothing about you is sent; it is a
+plain request to the GitHub API.
+
+- **Windows:** click *Update now*. Yansi downloads the new setup, closes, installs it and starts
+  again.
+- **Android:** tap *Update*. The first time, Android asks you to allow *Install unknown apps*
+  for Yansi; then it shows its own "update this app" confirmation.
+- **Mac:** the client shows the release page; update the host with the new tarball and
+  `install_host.sh`.
+
 ## Usage
 
 While connected:
@@ -205,6 +222,7 @@ latency (capture to display), decode time, frames rebuilt by FEC and frames lost
 | Bitrate | 40 Mbit/s | Higher is sharper. Can also be changed live from the menu |
 | Internet bitrate | 12 Mbit/s | Upper limit away from home; the real bitrate adapts to the path |
 | Relay URL | empty | Your own iroh relay; empty uses the public relays |
+| Check for updates when Yansi starts | on | See [Updates](#updates) |
 | Frame rate | 60 | 30, 60 or 120 fps |
 | Loss protection | 10 % | Extra error-correction packets. Raise to 20–30 on a noisy network |
 | Ctrl works as Cmd | on (Windows) | Ctrl+C/V/Z… act as Cmd on the Mac |
@@ -248,10 +266,11 @@ cargo build --release -p host -p client
 # Windows client, cross-compiled on macOS
 brew install mingw-w64 nasm
 rustup target add x86_64-pc-windows-gnu
-./scripts/build_windows.sh           # -> dist/windows/yansi.exe
+./scripts/build_windows.sh           # -> dist/windows/yansi.exe (icon embedded by client/build.rs)
+brew install makensis                # installer: packaging/windows/yansi.nsi, built by release.sh
 
 # Android app (Android SDK + NDK, Java 17+)
-rustup target add aarch64-linux-android x86_64-linux-android
+rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
 ./scripts/build_android.sh           # -> dist/android/yansi-<v>.apk
 # Release signing reads android/keystore.properties (storeFile, storePassword,
 # keyAlias, keyPassword). Without it the APK is debug-signed. Never commit it.

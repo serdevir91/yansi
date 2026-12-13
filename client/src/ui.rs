@@ -218,6 +218,7 @@ fn launcher(app: &mut App, ui: &mut egui::Ui) {
                         });
                     });
             }
+            update_banner(app, ui);
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 saved_hosts(app, ui);
                 discovered(app, ui);
@@ -493,6 +494,28 @@ fn settings(app: &mut App, ui: &mut egui::Ui) {
             ui.label(RichText::new("VSync applies after restarting Yansi.").color(WARN).small());
         }
 
+        section(ui, "Updates");
+        ui.checkbox(&mut s.auto_update, "Check for updates when Yansi starts");
+        ui.horizontal(|ui| {
+            let busy = app.updater.busy();
+            if ui.add_enabled(!busy, egui::Button::new("Check for updates")).clicked() {
+                app.updater.check(false);
+            }
+            if let Some(r) = match app.updater.get() {
+                crate::update::State::Available(r) => Some(r),
+                _ => None,
+            } {
+                let label = if cfg!(windows) { "Install" } else { "Download" };
+                if ui.add(primary(label)).clicked() {
+                    app.updater.install(r);
+                }
+            }
+        });
+        let (text, color) = update_status(&app.updater.get());
+        if !text.is_empty() {
+            ui.label(RichText::new(text).color(color).small());
+        }
+
         section(ui, "About");
         ui.label(RichText::new(format!("Yansi {}", env!("CARGO_PKG_VERSION"))).color(BODY));
         ui.label(note(format!("This computer: {}", crate::config::device_name())));
@@ -501,6 +524,59 @@ fn settings(app: &mut App, ui: &mut egui::Ui) {
     if app.cfg.settings != before {
         app.actions.push(Action::SaveConfig);
     }
+}
+
+fn update_status(st: &crate::update::State) -> (String, Color32) {
+    use crate::update::State;
+    match st {
+        State::Idle => (String::new(), DIM),
+        State::Checking => ("Checking…".into(), DIM),
+        State::UpToDate => (format!("Yansi {} is the latest version.", env!("CARGO_PKG_VERSION")), OK),
+        State::Available(r) => (format!("Yansi {} is available.", r.version), ACCENT),
+        State::Downloading(p) => (format!("Downloading the update… {p} %"), DIM),
+        State::Installing => ("Installing. Yansi restarts by itself.".into(), DIM),
+        State::Failed(e) => (format!("Update failed: {e}"), BAD),
+    }
+}
+
+/// "New version" strip on the start screen.
+fn update_banner(app: &mut App, ui: &mut egui::Ui) {
+    use crate::update::State;
+    let st = app.updater.get();
+    let show = match &st {
+        State::Available(_) => !*app.updater.dismissed.lock().unwrap(),
+        State::Downloading(_) | State::Installing => true,
+        _ => false,
+    };
+    if !show {
+        return;
+    }
+    ui.add_space(8.0);
+    egui::Frame::new()
+        .fill(ACCENT.gamma_multiply(0.14))
+        .stroke(Stroke::new(1.0, ACCENT.gamma_multiply(0.45)))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(egui::Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(update_status(&st).0).color(TEXT));
+                if let State::Downloading(p) = st {
+                    ui.add(egui::ProgressBar::new(p as f32 / 100.0).desired_width(160.0));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if let State::Available(r) = st {
+                        if ui.small_button("×").on_hover_text("Later").clicked() {
+                            *app.updater.dismissed.lock().unwrap() = true;
+                        }
+                        let label = if cfg!(windows) { "Update now" } else { "Download" };
+                        if ui.add(primary(label)).clicked() {
+                            app.updater.install(r);
+                        }
+                    }
+                });
+            });
+        });
 }
 
 fn overlay(app: &mut App, ui: &mut egui::Ui) {

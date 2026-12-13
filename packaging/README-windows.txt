@@ -1,7 +1,7 @@
 Yansi client for Windows
 
 1. On the Mac, install Yansi Host (see the project README). It lives in the menu bar.
-2. Double-click yansi.exe. Windows SmartScreen may warn about an unsigned program:
+2. Run the setup (or double-click yansi.exe for the portable version). Windows SmartScreen may warn about an unsigned program:
    More info > Run anyway. When the firewall asks, allow Yansi on Private networks
    (needed to find the Mac and to receive the picture).
 3. Your Mac appears under "Macs on this network". Click Pair.
@@ -17,3 +17,6 @@ Alt+Tab included, go to the Mac. Set the Mac's input source to the same layout a
 keyboard. Copied text is shared both ways (turn off under Settings > Clipboard).
 Settings (bitrate, frame rate, keyboard) are in the Settings panel of the start screen.
 Saved Macs and settings: %APPDATA%\Yansi\client.json (keep it private).
+
+Yansi checks for updates when it starts (Settings > Updates). With the setup version,
+"Update now" installs the new version and restarts Yansi.

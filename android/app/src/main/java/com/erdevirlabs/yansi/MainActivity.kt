@@ -3,6 +3,7 @@ package com.erdevirlabs.yansi
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
+import android.content.pm.PackageInstaller
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -35,7 +36,9 @@ class MainActivity : Activity() {
     private var discovered: List<Pair<String, String>> = emptyList() // (addr, name)
     private var discovering = false
     private var banner: Pair<String, Boolean>? = null
-    private var update: Pair<String, String>? = null // (version, url)
+    private var update: Updater.Release? = null
+    private var updateStatus: String? = null // download progress text
+    private var pendingApk: java.io.File? = null // waiting for "install unknown apps"
     private var helpOpen = false
 
     companion object {
@@ -62,11 +65,21 @@ class MainActivity : Activity() {
         val scroll = ScrollView(this).apply { setBackgroundColor(BG); addView(list); fitsSystemWindows = true }
         setContentView(scroll)
         render()
-        checkUpdate()
+        handleInstallStatus(intent)
+        if (store.autoUpdate) checkUpdate()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleInstallStatus(intent)
     }
 
     override fun onResume() {
         super.onResume()
+        pendingApk?.let { apk ->
+            if (Build.VERSION.SDK_INT < 26 || packageManager.canRequestPackageInstalls()) { pendingApk = null; installApk(apk) }
+        }
         render()
         discover()
     }
@@ -145,11 +158,12 @@ class MainActivity : Activity() {
             addView(column(text("Yansi", 26f, bold = true), text("Your Mac, on this phone", 13f, DIM)), LinearLayout.LayoutParams(0, -2, 1f))
             addView(button("Settings") { settingsDialog() })
         })
-        update?.let { (v, url) ->
+        update?.let { r ->
             list.addView(card(16f).apply {
                 background = rounded(0xFF1B2A45.toInt(), 16f, 0xFF2E4A7A.toInt())
-                addView(row(column(text("Update available", 15f, bold = true), text("Yansi $v", 13f, DIM)),
-                    button("Download", true) { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }))
+                val info = column(text("Update available", 15f, bold = true), text(updateStatus ?: "Yansi ${r.version}", 13f, DIM))
+                if (updateStatus != null) addView(info)
+                else addView(row(info, button(if (r.apkUrl != null) "Update" else "Download", true) { startUpdate(r) }))
             })
         }
         banner?.let { (msg, err) ->
@@ -367,6 +381,8 @@ class MainActivity : Activity() {
         head("Control")
         toggle("Trackpad mode (instead of touchscreen)", store.trackpad) { store.trackpad = it }
         toggle("Share copied text with the Mac", store.shareClipboard) { store.shareClipboard = it }
+        head("Updates")
+        toggle("Check for updates when Yansi starts", store.autoUpdate) { store.autoUpdate = it }
         head("About")
         box.addView(text("This phone: ${deviceName()}\nYansi ${packageManager.getPackageInfo(packageName, 0).versionName}", 13f, DIM))
         AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Settings").setView(ScrollView(this).apply { addView(box) })
@@ -379,15 +395,10 @@ class MainActivity : Activity() {
     private fun checkUpdate(manual: Boolean = false) {
         Thread {
             try {
-                val c = URL("https://api.github.com/repos/serdevir91/yansi/releases/latest").openConnection() as HttpURLConnection
-                c.connectTimeout = 5000; c.readTimeout = 5000
-                c.setRequestProperty("Accept", "application/vnd.github+json")
-                val j = JSONObject(c.inputStream.bufferedReader().readText())
-                val tag = j.getString("tag_name").removePrefix("v")
+                val r = Updater.latest()
                 val cur = packageManager.getPackageInfo(packageName, 0).versionName ?: "0"
-                val url = j.getString("html_url")
                 ui.post {
-                    if (newer(tag, cur)) { update = Pair(tag, url); render() }
+                    if (Updater.newer(r.version, cur)) { update = r; render() }
                     else if (manual) { banner = Pair("Yansi is up to date ($cur).", false); render() }
                 }
             } catch (_: Exception) {
@@ -396,13 +407,55 @@ class MainActivity : Activity() {
         }.start()
     }
 
-    private fun newer(a: String, b: String): Boolean {
-        val x = a.split('.').map { it.toIntOrNull() ?: 0 }
-        val y = b.split('.').map { it.toIntOrNull() ?: 0 }
-        for (i in 0 until maxOf(x.size, y.size)) {
-            val d = x.getOrElse(i) { 0 } - y.getOrElse(i) { 0 }
-            if (d != 0) return d > 0
+    private fun startUpdate(r: Updater.Release) {
+        if (r.apkUrl == null) { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(r.page))); return }
+        if (updateStatus != null) return
+        updateStatus = "Downloading…"; render()
+        Thread {
+            try {
+                val apk = Updater.download(this, r) { p ->
+                    ui.post { updateStatus = if (p >= 0) "Downloading… $p %" else "Downloading…"; render() }
+                }
+                ui.post { updateStatus = "Installing…"; render(); installApk(apk) }
+            } catch (e: Exception) {
+                ui.post { updateStatus = null; banner = Pair("Update failed: ${e.message ?: "download error"}", true); render() }
+            }
+        }.start()
+    }
+
+    private fun installApk(apk: java.io.File) {
+        if (Build.VERSION.SDK_INT >= 26 && !packageManager.canRequestPackageInstalls()) {
+            // Android asks once per app: allow Yansi to install updates, then come back.
+            pendingApk = apk
+            updateStatus = null
+            banner = Pair("Allow \"Install unknown apps\" for Yansi, then go back to finish the update.", false)
+            render()
+            startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
+            return
         }
-        return false
+        try {
+            Updater.install(this, apk)
+        } catch (e: Exception) {
+            updateStatus = null; banner = Pair("Update failed: ${e.message}", true); render()
+        }
+    }
+
+    private fun handleInstallStatus(i: Intent?) {
+        if (i?.action != Updater.ACTION_STATUS) return
+        when (i.getIntExtra(PackageInstaller.EXTRA_STATUS, -999)) {
+            PackageInstaller.STATUS_PENDING_USER_ACTION -> {
+                @Suppress("DEPRECATION")
+                val confirm = if (Build.VERSION.SDK_INT >= 33) i.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)
+                    else i.getParcelableExtra(Intent.EXTRA_INTENT)
+                confirm?.let { startActivity(it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+            }
+            PackageInstaller.STATUS_SUCCESS -> { updateStatus = null; render() }
+            else -> {
+                updateStatus = null
+                val msg = i.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE) ?: "cancelled"
+                banner = Pair("Update not installed: $msg", true); render()
+            }
+        }
+        setIntent(Intent(this, MainActivity::class.java))
     }
 }

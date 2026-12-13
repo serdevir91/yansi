@@ -1,6 +1,7 @@
 #!/bin/zsh
 # Build release artifacts into dist/release/ (no keys or personal settings inside).
-#   yansi-<v>-windows-x64.zip      client for Windows
+#   yansi-<v>-windows-x64-setup.exe  Windows installer (also used by the in-app updater)
+#   yansi-<v>-windows-x64.zip      client for Windows (portable)
 #   yansi-<v>-macos-arm64.tar.gz   client for macOS (Apple Silicon)
 #   yansi-host-<v>-macos-arm64.tar.gz  host binary + install scripts
 #   yansi-<v>-android.apk          Android app (needs android/keystore.properties)
@@ -19,6 +20,9 @@ cp dist/windows/yansi.exe $W/
 cp packaging/README-windows.txt $W/README.txt
 (cd $OUT && zip -q -r yansi-$V-windows-x64.zip yansi-$V-windows-x64)
 cp dist/windows/yansi.exe $OUT/yansi-$V-windows-x64.exe
+# Installer (NSIS, brew install makensis; crashes with bad_alloc under the C locale).
+LC_ALL=en_US.UTF-8 LANG=en_US.UTF-8 makensis -V2 -DVERSION=$V -DSRC="$ROOT/$W" -DICON="$ROOT/assets/yansi.ico" \
+  -DOUTFILE="$ROOT/$OUT/yansi-$V-windows-x64-setup.exe" packaging/windows/yansi.nsi
 
 M=$OUT/yansi-$V-macos-arm64; mkdir -p $M
 cp target/release/yansi $M/ && strip -S $M/yansi

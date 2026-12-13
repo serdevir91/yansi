@@ -1,6 +1,6 @@
 [package]
 name = "client"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 
 [dependencies]
@@ -16,6 +16,7 @@ pollster = "1.0.3"
 proto = { version = "1.0.0", path = "../proto" }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+ureq = { version = "3", features = ["json"] }
 wgpu = "30"
 winit = "0.30"
 

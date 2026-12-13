@@ -1,5 +1,5 @@
 #!/bin/zsh
-# Build the Android client: Rust JNI library (arm64 + x86_64) + APK.
+# Build the Android client: Rust JNI library (arm64, armv7, x86_64) + APK.
 #   scripts/build_android.sh [debug|release]   -> dist/android/yansi-<version>.apk
 set -euo pipefail
 ROOT=${0:a:h:h}
@@ -11,6 +11,9 @@ BIN=$NDK/toolchains/llvm/prebuilt/darwin-x86_64/bin
 API=26
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$BIN/aarch64-linux-android$API-clang
 export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER=$BIN/x86_64-linux-android$API-clang
+export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER=$BIN/armv7a-linux-androideabi$API-clang
+export CC_armv7_linux_androideabi=$BIN/armv7a-linux-androideabi$API-clang
+export AR_armv7_linux_androideabi=$BIN/llvm-ar
 export CC_aarch64_linux_android=$BIN/aarch64-linux-android$API-clang
 export CC_x86_64_linux_android=$BIN/x86_64-linux-android$API-clang
 export AR_aarch64_linux_android=$BIN/llvm-ar
@@ -18,7 +21,7 @@ export AR_x86_64_linux_android=$BIN/llvm-ar
 export RUSTFLAGS="--remap-path-prefix=$HOME=~"
 cd "$ROOT"
 JNI=android/app/src/main/jniLibs
-for t in aarch64-linux-android:arm64-v8a x86_64-linux-android:x86_64; do
+for t in aarch64-linux-android:arm64-v8a armv7-linux-androideabi:armeabi-v7a x86_64-linux-android:x86_64; do
   triple=${t%%:*}; abi=${t##*:}
   cargo build --release -p yansi-android --target $triple 2>&1 | grep -E "^(error|warning)" -A6 || true
   mkdir -p $JNI/$abi
@@ -33,4 +36,19 @@ TASK=assembleRelease; [[ $MODE == debug ]] && TASK=assembleDebug
 V=$(grep -m1 'versionName' app/build.gradle.kts | sed -E 's/.*"(.*)".*/\1/')
 mkdir -p "$ROOT/dist/android"
 cp app/build/outputs/apk/$MODE/app-$MODE.apk "$ROOT/dist/android/yansi-$V.apk"
+# AGP drops the v1 (JAR) signature for minSdk >= 24; some phone installers still want it and
+# report a v2-only APK as "invalid". Re-sign with v1 + v2 + v3 (password via env, never argv).
+if [[ $MODE == release && -f keystore.properties ]]; then
+  BT=$(ls -d $SDK/build-tools/* | sort -V | tail -1)
+  KS=$(grep -E '^storeFile=' keystore.properties | cut -d= -f2-)
+  [[ $KS == /* ]] || KS="app/$KS"
+  YANSI_KSP=$(grep -E '^storePassword=' keystore.properties | cut -d= -f2-) \
+  YANSI_KP=$(grep -E '^keyPassword=' keystore.properties | cut -d= -f2-) \
+  $BT/apksigner sign --ks "$KS" --ks-key-alias "$(grep -E '^keyAlias=' keystore.properties | cut -d= -f2-)" \
+    --ks-pass env:YANSI_KSP --key-pass env:YANSI_KP \
+    --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true \
+    "$ROOT/dist/android/yansi-$V.apk"
+  rm -f "$ROOT/dist/android/yansi-$V.apk.idsig"
+  $BT/apksigner verify "$ROOT/dist/android/yansi-$V.apk"
+fi
 echo "built dist/android/yansi-$V.apk"
