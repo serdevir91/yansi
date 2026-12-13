@@ -222,7 +222,7 @@ fn dump(display: usize, scale: f32, path: &PathBuf, seconds: u64, kbps: u32, fps
     let even = |v: f32| ((v.round() as u32) & !1).max(2);
     let (w, h) = (even(disp.pixels_wide() as f32 * scale), even(disp.pixels_high() as f32 * scale));
     let (tx, rx) = mpsc::channel();
-    let enc = Arc::new(vt::Encoder::new(w, h, fps, kbps * 1000, tx)?);
+    let enc = Arc::new(vt::Encoder::new(w, h, fps, kbps * 1000, None, tx)?);
     let e2 = enc.clone();
     let first = Arc::new(AtomicBool::new(true));
     let cap = capture::Capture::start(display_id, w, h, fps, true, move |pb| {

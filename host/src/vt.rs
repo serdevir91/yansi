@@ -60,6 +60,7 @@ unsafe extern "C" {
     static kVTVideoEncoderSpecification_EnableLowLatencyRateControl: CFStringRef;
     static kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: CFStringRef;
     static kVTEncodeFrameOptionKey_ForceKeyFrame: CFStringRef;
+    static kVTCompressionPropertyKey_MaxAllowedFrameQP: CFStringRef;
 
     fn VTCompressionSessionCreate(
         allocator: *const c_void,
@@ -149,7 +150,9 @@ fn set_prop(session: *mut c_void, name: &str, key: CFStringRef, val: &CFType) ->
 }
 
 impl Encoder {
-    pub fn new(width: u32, height: u32, fps: u32, bitrate_bps: u32, tx: Sender<EncodedFrame>) -> Result<Self> {
+    /// `max_qp`: upper bound for the frame QP (lower = sharper, more bits). Used on the local
+    /// network so parts of the screen never stay blurry after fast motion; `None` over the internet.
+    pub fn new(width: u32, height: u32, fps: u32, bitrate_bps: u32, max_qp: Option<i32>, tx: Sender<EncodedFrame>) -> Result<Self> {
         let shared = Box::into_raw(Box::new(Shared { tx: Mutex::new(tx) }));
         let mut session: *mut c_void = ptr::null_mut();
         let make_spec = |low_latency: bool| {
@@ -222,6 +225,10 @@ impl Encoder {
                 &CFNumber::from(i32::MAX).as_CFType());
             set_prop(session, "MaxKeyFrameIntervalDuration", kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
                 &CFNumber::from(0i32).as_CFType());
+            if let Some(qp) = max_qp {
+                set_prop(session, "MaxAllowedFrameQP", kVTCompressionPropertyKey_MaxAllowedFrameQP,
+                    &CFNumber::from(qp).as_CFType());
+            }
             set_prop(session, "PrioritizeEncodingSpeedOverQuality",
                 kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, &t);
             VTCompressionSessionPrepareToEncodeFrames(session);

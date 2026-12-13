@@ -129,6 +129,9 @@ pub fn run(state: Arc<HostState>) -> Result<()> {
     Ok(())
 }
 
+/// H.264 QP ceiling on the local network: text stays crisp after scrolling or window moves.
+const MAX_QP_LAN: i32 = 30;
+
 fn set_socket_buffers(s: &UdpSocket) {
     use std::os::fd::AsRawFd;
     let size: LibcInt = 4 * 1024 * 1024;
@@ -312,7 +315,7 @@ fn session(sh: Arc<Shared>, mut stream: TcpStream) -> Result<()> {
     let _awake = Caffeinate::start();
     // Internet paths: pace close to the bitrate instead of LAN line rate.
     let pace_mbps = if remote.is_some() && set.pace_mbps == 0 { (bitrate_kbps / 1000 * 2).max(8) } else { set.pace_mbps };
-    let opts = StreamOpts { display_id, width, height, fps, bitrate_kbps, fec_pct, view_only, show_cursor: set.show_cursor, pace_mbps, shard };
+    let opts = StreamOpts { display_id, width, height, fps, bitrate_kbps, fec_pct, view_only, show_cursor: set.show_cursor, pace_mbps, shard, internet: remote.is_some() };
     let result = stream_session(&sh, id, &mut reader, &writer, opts, keyframe, keys.host_to_client.clone());
     {
         let mut st = sh.state.status.lock().unwrap();
@@ -347,6 +350,8 @@ struct StreamOpts {
     show_cursor: bool,
     pace_mbps: u32,
     shard: usize,
+    /// Session came over the internet (remote.rs bridge).
+    internet: bool,
 }
 
 fn pair_session(sh: &Arc<Shared>, mut stream: TcpStream, peer: SocketAddr) -> Result<()> {
@@ -381,9 +386,11 @@ fn stream_session(
     keyframe: Arc<AtomicBool>,
     h2c: ChaCha20Poly1305,
 ) -> Result<()> {
-    let StreamOpts { display_id, width, height, fps, bitrate_kbps, fec_pct, view_only, show_cursor, pace_mbps, shard } = o;
+    let StreamOpts { display_id, width, height, fps, bitrate_kbps, fec_pct, view_only, show_cursor, pace_mbps, shard, internet } = o;
     let (tx, rx) = mpsc::channel::<vt::EncodedFrame>();
-    let encoder = Arc::new(vt::Encoder::new(width, height, fps, bitrate_kbps * 1000, tx)?);
+    // QP cap only where bandwidth is plentiful (local network); internet paths adapt instead.
+    let max_qp = if !internet { Some(MAX_QP_LAN) } else { None };
+    let encoder = Arc::new(vt::Encoder::new(width, height, fps, bitrate_kbps * 1000, max_qp, tx)?);
     let stop = Arc::new(AtomicBool::new(false));
     let bitrate = Arc::new(AtomicU32::new(bitrate_kbps));
 
@@ -398,6 +405,10 @@ fn stream_session(
     let last_pb: Arc<Mutex<Option<Retained>>> = Arc::new(Mutex::new(None));
     let last_encode = Arc::new(Mutex::new(Instant::now()));
     let refine = Arc::new(AtomicU32::new(0));
+    // Static parts of the screen keep the quality of the frame they last changed in. While
+    // something keeps moving (clock, cursor, video), re-encode the current picture now and then
+    // so those parts sharpen too. Less often over the internet to save bandwidth.
+    let refresh_every = if !internet { Duration::from_millis(1000) } else { Duration::from_millis(4000) };
 
     let cap = {
         let enc = encoder.clone();
@@ -406,9 +417,14 @@ fn stream_session(
         let last_encode = last_encode.clone();
         let refine = refine.clone();
         capture::Capture::start(display_id, width, height, fps, show_cursor, move |pb| {
+            // Encode and remember the buffer under one lock, with the timestamp taken inside it:
+            // the pump below re-encodes `last_pb`, and without this it could encode the previous
+            // picture after this newer one (text jumping back and forth while scrolling).
+            let mut guard = last_pb.lock().unwrap();
             let force = kf.swap(false, Ordering::SeqCst);
             enc.encode(pb, proto::now_us(), force);
-            *last_pb.lock().unwrap() = Some(Retained::new(pb));
+            *guard = Some(Retained::new(pb));
+            drop(guard);
             *last_encode.lock().unwrap() = Instant::now();
             refine.store(0, Ordering::SeqCst);
         })?
@@ -423,19 +439,27 @@ fn stream_session(
         let last_encode = last_encode.clone();
         let refine = refine.clone();
         std::thread::spawn(move || {
+            let mut last_refresh = Instant::now();
             while !stop.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(10));
                 let idle = last_encode.lock().unwrap().elapsed();
                 let want_kf = kf.load(Ordering::SeqCst) && idle > Duration::from_millis(30);
                 let want_refine = idle > Duration::from_millis(150) && refine.load(Ordering::SeqCst) < 2;
-                if !(want_kf || want_refine) {
+                // Between two captured frames (idle > 12 ms), not right after one.
+                let want_refresh = last_refresh.elapsed() >= refresh_every && idle > Duration::from_millis(12);
+                if !(want_kf || want_refine || want_refresh) {
                     continue;
                 }
                 let guard = last_pb.lock().unwrap();
                 let Some(pb) = guard.as_ref() else { continue };
+                // A frame may have been captured while we waited for the lock.
+                if last_encode.lock().unwrap().elapsed() < Duration::from_millis(12) {
+                    continue;
+                }
                 let force = want_kf && kf.swap(false, Ordering::SeqCst);
                 enc.encode(pb.0, proto::now_us(), force);
                 drop(guard);
+                last_refresh = Instant::now();
                 if !force {
                     refine.fetch_add(1, Ordering::SeqCst);
                 }
@@ -541,8 +565,10 @@ fn send_loop(
     let stats_bytes = AtomicU64::new(0);
     while let Ok(f) = rx.recv() {
         let addr = sh.udp_session.lock().unwrap().as_ref().filter(|s| s.id == id).and_then(|s| s.addr);
-        let Some(addr) = addr else { continue };
+        // Count every frame, even one we cannot send yet: the client then sees the gap and
+        // asks for a keyframe instead of decoding P-frames whose reference it never got.
         frame_id = frame_id.wrapping_add(1);
+        let Some(addr) = addr else { continue };
         st_enc_us += proto::now_us().saturating_sub(f.capture_us);
         let flags = if f.keyframe { fec::FLAG_KEYFRAME } else { 0 };
         let pkts = fec::packetize(&mut rs, frame_id, flags, f.capture_us, &f.data, fec_pct, shard);
