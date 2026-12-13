@@ -1,0 +1,21 @@
+# Yansi client settings. Rename this file to yansi.cfg and keep it next to the program.
+# Command-line arguments override these values.
+
+# Mac's address on your network (System Settings > Wi-Fi/Ethernet > Details > IP address)
+host=192.168.1.20
+
+# Pairing key from the Mac: "~/Applications/Yansi Host.app/Contents/MacOS/yansi-host" key
+key=PASTE_THE_64_CHARACTER_KEY_HERE
+
+# Video bitrate in Mbit/s (20-80 is typical on 5 GHz Wi-Fi)
+bitrate=50
+fps=60
+# Forward error correction: extra packets in percent (raise on a noisy network)
+fec=10
+# Ctrl acts as Cmd on the Mac (Ctrl+C, Ctrl+V, ...)
+swap_ctrl_cmd=true
+# Swap the two ISO keys if < > and the key under Esc come out wrong
+iso_swap=false
+fullscreen=false
+# Wait for vertical sync (smoother, about one frame more latency)
+vsync=false

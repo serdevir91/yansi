@@ -1,0 +1,211 @@
+//! Mouse/keyboard injection with CGEvent (needs the Accessibility permission).
+
+use core_graphics::display::CGDisplay;
+use core_graphics::event::{
+    CGEvent, CGEventFlags, CGEventTapLocation, CGEventType, CGMouseButton, EventField, ScrollEventUnit,
+};
+use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
+use core_graphics::geometry::CGPoint;
+use proto::msg::{BTN_LEFT, BTN_MIDDLE, BTN_RIGHT};
+use std::collections::HashSet;
+use std::time::Instant;
+
+pub struct Injector {
+    display: CGDisplay,
+    pos: CGPoint,
+    buttons: [bool; 3],
+    keys: HashSet<u16>,
+    flags: CGEventFlags,
+    last_click: Option<(u8, Instant, CGPoint, i64)>,
+    scroll_acc: (f32, f32),
+}
+
+fn modifier_flag(keycode: u16) -> Option<CGEventFlags> {
+    Some(match keycode {
+        56 | 60 => CGEventFlags::CGEventFlagShift,
+        59 | 62 => CGEventFlags::CGEventFlagControl,
+        58 | 61 => CGEventFlags::CGEventFlagAlternate,
+        55 | 54 => CGEventFlags::CGEventFlagCommand,
+        63 => CGEventFlags::CGEventFlagSecondaryFn,
+        _ => return None,
+    })
+}
+
+impl Injector {
+    pub fn new(display_id: u32) -> Self {
+        let display = CGDisplay::new(display_id);
+        let b = display.bounds();
+        Self {
+            display,
+            pos: CGPoint::new(b.origin.x + b.size.width / 2.0, b.origin.y + b.size.height / 2.0),
+            buttons: [false; 3],
+            keys: HashSet::new(),
+            flags: CGEventFlags::CGEventFlagNull,
+            last_click: None,
+            scroll_acc: (0.0, 0.0),
+        }
+    }
+
+    fn source() -> Option<CGEventSource> {
+        CGEventSource::new(CGEventSourceStateID::HIDSystemState).ok()
+    }
+
+    fn post(&self, ev: CGEvent) {
+        ev.set_flags(self.flags);
+        ev.post(CGEventTapLocation::HID);
+    }
+
+    pub fn mouse_move(&mut self, nx: f32, ny: f32) {
+        let b = self.display.bounds();
+        let nx = nx.clamp(0.0, 1.0) as f64;
+        let ny = ny.clamp(0.0, 1.0) as f64;
+        self.pos = CGPoint::new(
+            b.origin.x + nx * (b.size.width - 1.0),
+            b.origin.y + ny * (b.size.height - 1.0),
+        );
+        let (ty, btn) = if self.buttons[0] {
+            (CGEventType::LeftMouseDragged, CGMouseButton::Left)
+        } else if self.buttons[1] {
+            (CGEventType::RightMouseDragged, CGMouseButton::Right)
+        } else if self.buttons[2] {
+            (CGEventType::OtherMouseDragged, CGMouseButton::Center)
+        } else {
+            (CGEventType::MouseMoved, CGMouseButton::Left)
+        };
+        if let Some(src) = Self::source() {
+            if let Ok(ev) = CGEvent::new_mouse_event(src, ty, self.pos, btn) {
+                self.post(ev);
+            }
+        }
+    }
+
+    pub fn mouse_button(&mut self, button: u8, down: bool) {
+        let (ty, btn) = match (button, down) {
+            (BTN_LEFT, true) => (CGEventType::LeftMouseDown, CGMouseButton::Left),
+            (BTN_LEFT, false) => (CGEventType::LeftMouseUp, CGMouseButton::Left),
+            (BTN_RIGHT, true) => (CGEventType::RightMouseDown, CGMouseButton::Right),
+            (BTN_RIGHT, false) => (CGEventType::RightMouseUp, CGMouseButton::Right),
+            (BTN_MIDDLE, true) => (CGEventType::OtherMouseDown, CGMouseButton::Center),
+            (BTN_MIDDLE, false) => (CGEventType::OtherMouseUp, CGMouseButton::Center),
+            _ => return,
+        };
+        let idx = button as usize;
+        if self.buttons[idx] == down {
+            return;
+        }
+        self.buttons[idx] = down;
+        // Click count so double/triple clicks work.
+        let clicks = if down {
+            let n = match self.last_click {
+                Some((b, t, p, n))
+                    if b == button
+                        && t.elapsed().as_millis() < 450
+                        && (p.x - self.pos.x).abs() < 5.0
+                        && (p.y - self.pos.y).abs() < 5.0 => n + 1,
+                _ => 1,
+            };
+            self.last_click = Some((button, Instant::now(), self.pos, n));
+            n
+        } else {
+            self.last_click.map(|c| c.3).unwrap_or(1)
+        };
+        if let Some(src) = Self::source() {
+            if let Ok(ev) = CGEvent::new_mouse_event(src, ty, self.pos, btn) {
+                ev.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, clicks);
+                self.post(ev);
+            }
+        }
+    }
+
+    pub fn scroll(&mut self, dx: f32, dy: f32, pixels: bool) {
+        let Some(src) = Self::source() else { return };
+        let ev = if pixels {
+            CGEvent::new_scroll_event(src, ScrollEventUnit::PIXEL, 2, dy.round() as i32, dx.round() as i32, 0)
+        } else {
+            self.scroll_acc.0 += dx;
+            self.scroll_acc.1 += dy;
+            let (lx, ly) = (self.scroll_acc.0.trunc(), self.scroll_acc.1.trunc());
+            self.scroll_acc.0 -= lx;
+            self.scroll_acc.1 -= ly;
+            if lx == 0.0 && ly == 0.0 {
+                return;
+            }
+            CGEvent::new_scroll_event(src, ScrollEventUnit::LINE, 2, ly as i32, lx as i32, 0)
+        };
+        if let Ok(ev) = ev {
+            self.post(ev);
+        }
+    }
+
+    pub fn key(&mut self, keycode: u16, down: bool) {
+        if keycode == 57 {
+            // Caps Lock toggles on key down only.
+            if down {
+                self.flags.toggle(CGEventFlags::CGEventFlagAlphaShift);
+            }
+        } else if let Some(f) = modifier_flag(keycode) {
+            if down {
+                self.flags.insert(f);
+            } else {
+                // Keep the flag if the twin key (left/right) is still held.
+                let twin_held = self.keys.iter().any(|&k| k != keycode && modifier_flag(k) == Some(f));
+                if !twin_held {
+                    self.flags.remove(f);
+                }
+            }
+        }
+        if down {
+            self.keys.insert(keycode);
+        } else {
+            self.keys.remove(&keycode);
+        }
+        if let Some(src) = Self::source() {
+            if let Ok(ev) = CGEvent::new_keyboard_event(src, keycode, down) {
+                if (123..=126).contains(&keycode) {
+                    // Arrow keys carry these flags on real hardware.
+                    ev.set_flags(self.flags | CGEventFlags::CGEventFlagNumericPad | CGEventFlags::CGEventFlagSecondaryFn);
+                    ev.post(CGEventTapLocation::HID);
+                } else {
+                    self.post(ev);
+                }
+            }
+        }
+    }
+
+    /// Release every held key and button (on disconnect or client focus loss).
+    pub fn release_all(&mut self) {
+        let keys: Vec<u16> = self.keys.iter().copied().collect();
+        for k in keys {
+            self.key(k, false);
+        }
+        for b in 0..3u8 {
+            if self.buttons[b as usize] {
+                self.mouse_button(b, false);
+            }
+        }
+        self.flags.remove(
+            CGEventFlags::CGEventFlagShift
+                | CGEventFlags::CGEventFlagControl
+                | CGEventFlags::CGEventFlagAlternate
+                | CGEventFlags::CGEventFlagCommand
+                | CGEventFlags::CGEventFlagSecondaryFn,
+        );
+    }
+}
+
+/// True if this process may post input events (Accessibility permission).
+pub fn accessibility_trusted(prompt: bool) -> bool {
+    use core_foundation::base::TCFType;
+    use core_foundation::boolean::CFBoolean;
+    use core_foundation::dictionary::CFDictionary;
+    use core_foundation::string::CFString;
+    #[link(name = "ApplicationServices", kind = "framework")]
+    unsafe extern "C" {
+        fn AXIsProcessTrustedWithOptions(options: *const std::ffi::c_void) -> u8;
+    }
+    let opts = CFDictionary::from_CFType_pairs(&[(
+        CFString::new("AXTrustedCheckOptionPrompt"),
+        if prompt { CFBoolean::true_value() } else { CFBoolean::false_value() },
+    )]);
+    unsafe { AXIsProcessTrustedWithOptions(opts.as_concrete_TypeRef() as _) != 0 }
+}

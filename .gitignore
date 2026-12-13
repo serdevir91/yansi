@@ -1,0 +1,4 @@
+/target
+/dist
+/.signing
+.brew_install.log
