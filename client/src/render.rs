@@ -26,8 +26,16 @@ struct Planes {
     bind: wgpu::BindGroup,
 }
 
+/// egui output to draw on top of the video.
+pub struct UiPaint {
+    pub prims: Vec<egui::ClippedPrimitive>,
+    pub textures: egui::TexturesDelta,
+    pub ppp: f32,
+}
+
 pub struct Renderer {
     pub window: Arc<Window>,
+    egui: egui_wgpu::Renderer,
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -163,7 +171,8 @@ impl Renderer {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        Ok(Self { window, surface, device, queue, config, pipeline, layout, sampler, planes: None })
+        let egui = egui_wgpu::Renderer::new(&device, format, egui_wgpu::RendererOptions::default());
+        Ok(Self { window, egui, surface, device, queue, config, pipeline, layout, sampler, planes: None })
     }
 
     pub fn resize(&mut self, w: u32, h: u32) {
@@ -185,7 +194,6 @@ impl Renderer {
             format: wgpu::TextureFormat::R8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
-            texture_binding_view_dimension: None,
         })
     }
 
@@ -222,6 +230,11 @@ impl Renderer {
         write(&p.v, &f.v, f.uv_stride, cw, ch);
     }
 
+    /// Forget the last video frame (back to the launcher).
+    pub fn clear_video(&mut self) {
+        self.planes = None;
+    }
+
     /// Letterboxed video rectangle in window pixels: (x, y, w, h).
     pub fn video_rect(&self) -> (f32, f32, f32, f32) {
         let (ww, wh) = (self.config.width as f32, self.config.height as f32);
@@ -231,7 +244,24 @@ impl Renderer {
         (((ww - w) / 2.0).floor(), ((wh - h) / 2.0).floor(), w.floor(), h.floor())
     }
 
-    pub fn draw(&mut self) {
+    pub fn draw(&mut self, ui: Option<UiPaint>) {
+        // Texture updates must never be lost, even when no surface frame is available.
+        if let Some(ui) = &ui {
+            for (id, deltas) in &ui.textures.set {
+                for delta in deltas.iter() {
+                    self.egui.update_texture(&self.device, &self.queue, *id, delta);
+                }
+            }
+        }
+        self.draw_inner(ui.as_ref());
+        if let Some(ui) = &ui {
+            for id in &ui.textures.free {
+                self.egui.free_texture(id);
+            }
+        }
+    }
+
+    fn draw_inner(&mut self, ui: Option<&UiPaint>) {
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
             _ => {
@@ -265,7 +295,24 @@ impl Renderer {
                 }
             }
         }
-        self.queue.submit([enc.finish()]);
+        let mut extra = Vec::new();
+        if let Some(ui) = ui {
+            let sd = egui_wgpu::ScreenDescriptor { size_in_pixels: [self.config.width, self.config.height], pixels_per_point: ui.ppp };
+            extra = self.egui.update_buffers(&self.device, &self.queue, &mut enc, &ui.prims, &sd);
+            let rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("egui"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                ..Default::default()
+            });
+            self.egui.render(&mut rp.forget_lifetime(), &ui.prims, &sd);
+        }
+        extra.push(enc.finish());
+        self.queue.submit(extra);
         self.window.pre_present_notify();
         self.queue.present(frame);
     }

@@ -4,19 +4,27 @@ Low-latency remote desktop: macOS host, Windows/macOS client, same LAN. Rust wor
 Personal/LAN tool, not a store app (no IAP/review/update baseline).
 
 ## Layout
-- `proto/`: shared protocol. `crypto.rs` (PSK + HKDF, ChaCha20-Poly1305, sealed TCP framing),
-  `msg.rs` (control messages), `fec.rs` (frame -> 1180-byte shards, Reed-Solomon FEC, reassembly).
+- `proto/`: shared protocol. `crypto.rs` (hello v2 with mode + device id, HKDF, ChaCha20-Poly1305,
+  sealed TCP framing), `pair.rs` (SPAKE2 6-digit code pairing -> per-device key), `msg.rs`
+  (control messages), `fec.rs` (frame -> 1180-byte shards, Reed-Solomon FEC, reassembly).
 - `host/` (`yansi-host`, macOS only): `capture.rs` ScreenCaptureKit NV12 -> `vt.rs` VideoToolbox
   H.264 (ConstrainedHigh, low-latency rate control, no B-frames, IDR only on request) ->
-  `main.rs` packetise + seal + token-bucket pacing over UDP. `input.rs` injects CGEvents.
+  `server.rs` handshake/pairing, packetise + seal + token-bucket pacing over UDP. `input.rs` injects
+  CGEvents. `state.rs` settings/devices/pairing/status (JSON in `~/Library/Application Support/Yansi`),
+  `ui.rs` eframe window + tray-icon menu, `login.rs` start-at-login LaunchAgent, `main.rs` CLI +
+  single-instance socket (`host.sock`: `show`, `pair`).
 - `client/` (`yansi`, Windows + macOS): `net.rs` TCP control + UDP receive/FEC/loss -> keyframe
-  request, `main.rs` winit app + openh264 decode thread, `render.rs` wgpu I420 -> RGB (BT.709
-  limited), `keymap.rs` physical key -> macOS kVK codes.
+  request, pairing; `main.rs` winit app (launcher / streaming states) + openh264 decode thread;
+  `ui.rs` egui launcher, pair dialog, settings, in-stream menu; `render.rs` wgpu 30 I420 -> RGB
+  (BT.709 limited) + egui-wgpu overlay; `config.rs` client.json (saved Macs, settings), discovery;
+  `keymap.rs` physical key -> macOS kVK codes.
 
 ## Protocol
 - One port (default 9300) for TCP control and UDP video.
-- TCP: plaintext nonce exchange, then every message sealed; the first client message (Hello)
-  proves the key. At most 4 unauthenticated connections; failed auth waits 1 s.
+- TCP: plaintext hello (MAGIC, VERSION=2, mode 0 session / 1 pair, device id, nonce), then every
+  message sealed with that device's key; the first client message (Hello) proves the key.
+  Device id all-zero = legacy master key file (off unless created in Advanced).
+  Pair mode only works while the Mac shows a code (2 min, 3 wrong codes close it). At most 4 unauthenticated connections; failed auth waits 1 s.
   Pings every 500 ms give RTT and the host-client clock offset.
 - UDP: `kind u8 | counter u64` clear (AAD) + sealed payload. Client sends sealed punch packets;
   the host only streams to the address of the latest authenticated punch (counter must increase).
@@ -30,15 +38,22 @@ Personal/LAN tool, not a store app (no IAP/review/update baseline).
   LaunchAgent `com.erdevirlabs.yansi.host`, log `~/Library/Logs/yansi-host.log`).
 - Release artifacts: `scripts/release.sh <version>` -> `dist/release/` (Windows zip, macOS host
   tarball, macOS client). Needs `brew install mingw-w64 nasm` and the `x86_64-pc-windows-gnu` target.
-- Tests: `cargo test -p proto`. Loopback: `YANSI_KEY=$(yansi-host key) target/release/yansi 127.0.0.1 --view-only`
-  (`--drop-pct N` simulates loss). Never loop back without `--view-only` (mouse feedback loop).
+- Tests: `cargo test -p proto`. Loopback: `yansi-host pair` prints a code, then
+  `target/release/yansi 127.0.0.1 --code <code>`; later `target/release/yansi 127.0.0.1:9300`.
+  Set View only in the client settings first or keep the mouse off the window (feedback loop).
+  `--drop-pct N` simulates loss.
+- Screenshots from an agent shell (no Screen Recording there): run `yansi-host dump` as a one-off
+  launchd job (`launchctl submit -l yansi.snap -- "<app>/Contents/MacOS/yansi-host" dump x.h264
+  --seconds 1`), then `ffmpeg -i x.h264 -frames:v 1 x.png`.
 - Encoder check without network: `yansi-host dump out.h264 --seconds 5`.
 
 ## Rules
 - Permissions (Screen Recording, Accessibility) belong to the signed app bundle; keep the
   identity in `~/Library/Application Support/Yansi/signing/` so grants survive rebuilds. Never ad-hoc sign the bundle.
-- The signing dir and `dist/` hold secrets (keychain password, configs with keys): never commit them.
-  Release zips ship `yansi.cfg.example` only, never a real key.
+- The signing dir, `devices.json`, `client.json` and `dist/` hold secrets: never commit them.
+  `release.sh` fails if the master key or any paired-device key appears in an artifact.
+- egui needs the `default_fonts` feature in the client (without it all text is boxes).
+- egui texture deltas must be applied every frame even if the surface frame is skipped.
 
 ## Next
 Windows hardware decode (Media Foundation / D3D11) if openh264 is slow, audio (SCK audio + Opus),

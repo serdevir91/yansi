@@ -1,16 +1,19 @@
 //! Yansi client: shows a Yansi host's screen and forwards mouse/keyboard.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod config;
 mod keymap;
 mod net;
 mod render;
-mod setup;
+mod ui;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use clap::Parser;
+use config::{Config, SavedHost};
 use net::{Conn, Options, Stats};
 use proto::msg::{Msg, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT};
-use render::{Renderer, YuvFrame};
+use render::{Renderer, UiPaint, YuvFrame};
+use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
@@ -22,91 +25,99 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
 #[derive(Parser, Clone)]
-#[command(name = "yansi", about = "Yansi client: low-latency remote control of a Mac")]
+#[command(name = "yansi", version, about = "Yansi client: low-latency remote control of a Mac")]
 struct Args {
-    /// Host address (ip, ip:port or name). Falls back to yansi.cfg next to the program.
+    /// Connect to this Mac right away (a saved name or address).
     host: Option<String>,
-    /// Pairing key (64 hex chars, from `yansi-host key`).
-    #[arg(long, env = "YANSI_KEY")]
+    /// Pair with HOST using the 6-digit code it shows, then connect.
+    #[arg(long)]
+    code: Option<String>,
+    /// Connect with a master key (64 hex chars) instead of a pairing.
+    #[arg(long, env = "YANSI_KEY", hide_env_values = true)]
     key: Option<String>,
-    /// Video bitrate in Mbit/s.
-    #[arg(long)]
-    bitrate: Option<u32>,
-    /// Frame rate cap.
-    #[arg(long)]
-    fps: Option<u16>,
-    /// Forward error correction overhead in percent (0 disables).
-    #[arg(long)]
-    fec: Option<u8>,
-    /// Only watch, never send input.
-    #[arg(long)]
-    view_only: bool,
-    /// Wait for vertical sync (smoother, +1 frame latency).
-    #[arg(long)]
-    vsync: bool,
-    /// Swap Ctrl and Cmd (Windows habits: Ctrl+C acts as Cmd+C).
-    #[arg(long)]
-    swap_ctrl_cmd: bool,
-    /// Swap the two ISO keys (< > and the key under Esc) if they come out wrong.
-    #[arg(long)]
-    iso_swap: bool,
-    /// Start fullscreen.
-    #[arg(long)]
-    fullscreen: bool,
     /// Debug: drop this percent of video packets.
-    #[arg(long, default_value_t = 0)]
+    #[arg(long, default_value_t = 0, hide = true)]
     drop_pct: u8,
 }
 
-/// Settings from `yansi.cfg` (key=value lines) next to the executable.
-fn apply_config_file(a: &mut Args) {
-    let dir = setup::exe_dir();
-    for name in setup::CONFIG_NAMES {
-        if let Ok(text) = std::fs::read_to_string(dir.join(name)) {
-            apply_config_text(a, &text);
-        }
-    }
-}
-
-fn apply_config_text(a: &mut Args, text: &str) {
-    for line in text.lines() {
-        let line = line.trim();
-        if line.starts_with('#') {
-            continue;
-        }
-        let Some((k, v)) = line.split_once('=') else { continue };
-        let v = v.trim().to_string();
-        if v.is_empty() || v.contains("PASTE") {
-            continue; // untouched template value
-        }
-        match k.trim() {
-            "host" if a.host.is_none() => a.host = Some(v),
-            "key" if a.key.is_none() => a.key = Some(v),
-            "bitrate" if a.bitrate.is_none() => a.bitrate = v.parse().ok(),
-            "fps" if a.fps.is_none() => a.fps = v.parse().ok(),
-            "fec" if a.fec.is_none() => a.fec = v.parse().ok(),
-            "swap_ctrl_cmd" => a.swap_ctrl_cmd |= v == "true" || v == "1",
-            "iso_swap" => a.iso_swap |= v == "true" || v == "1",
-            "fullscreen" => a.fullscreen |= v == "true" || v == "1",
-            "vsync" => a.vsync |= v == "true" || v == "1",
-            _ => {}
-        }
-    }
-}
-
-enum UserEvent {
+pub enum UserEvent {
     Frame,
-    Closed,
+    Closed(u64),
+    Connected(u64, std::result::Result<Conn, String>),
+    Paired(std::result::Result<SavedHost, String>),
+    Discovered(Vec<(SocketAddr, String)>),
 }
 
-struct App {
+pub struct Session {
+    pub conn: Conn,
+    pub sid: u64,
+    pub name: String,
+    pub started: Instant,
+    pub we_went_fullscreen: bool,
+}
+
+#[derive(Default, Clone)]
+pub struct Live {
+    pub fps: f64,
+    pub mbps: f64,
+    pub rtt_ms: f64,
+    pub latency_ms: f64,
+    pub decode_ms: f64,
+    pub lost: u64,
+    pub fec: u64,
+}
+
+pub struct PairDialog {
+    pub name: String,
+    pub addr: String,
+    pub code: String,
+    pub busy: bool,
+    pub error: Option<String>,
+    pub focus: bool,
+}
+
+/// Things the UI asks the app to do after the egui pass.
+pub enum Action {
+    Connect(usize),
+    CancelConnect,
+    Forget(usize),
+    OpenPair { name: String, addr: String },
+    SubmitPair,
+    Discover,
+    Disconnect,
+    SetBitrate(u32),
+    ToggleFullscreen,
+    CloseMenu,
+    SaveConfig,
+}
+
+pub struct App {
+    pub cfg: Config,
     args: Args,
-    conn: Option<Conn>,
-    ctrl: Sender<Msg>,
-    stats: Arc<Stats>,
-    latest: Arc<Mutex<Option<YuvFrame>>>,
     renderer: Option<Renderer>,
-    host_size: (u32, u32),
+    egui_ctx: egui::Context,
+    egui_state: Option<egui_winit::State>,
+    proxy: EventLoopProxy<UserEvent>,
+    sid: u64,
+    pub session: Option<Session>,
+    /// (generation, Mac name) while a connect runs.
+    pub connecting: Option<(u64, String)>,
+    latest: Arc<Mutex<Option<YuvFrame>>>,
+    // launcher state
+    pub discovered: Vec<(SocketAddr, String)>,
+    pub discovering: bool,
+    last_discover: Instant,
+    pub add_addr: String,
+    pub pair: Option<PairDialog>,
+    pub banner: Option<(String, bool)>, // (text, is_error)
+    pub confirm_forget: Option<usize>,
+    pub show_settings: bool,
+    pub actions: Vec<Action>,
+    // streaming overlay
+    pub menu_open: bool,
+    pub hint_until: Instant,
+    pub live: Live,
+    next_repaint: Option<Instant>,
     // stats
     shown: u64,
     lat_sum_us: i64,
@@ -116,13 +127,14 @@ struct App {
     last_lost: u64,
     last_fec: u64,
     mods_down: [bool; 3], // ctrl, alt, shift (for hotkeys)
-    error: Option<String>,
 }
 
 impl App {
     fn send(&self, m: Msg) {
-        if !self.args.view_only {
-            let _ = self.ctrl.send(m);
+        if let Some(s) = &self.session {
+            if !self.cfg.settings.view_only {
+                let _ = s.conn.ctrl.send(m);
+            }
         }
     }
 
@@ -130,27 +142,210 @@ impl App {
         self.mods_down.iter().all(|&m| m)
     }
 
-    fn update_title(&mut self) {
+    /// egui is drawn (and gets input) in the launcher and while the in-stream menu is open.
+    fn ui_interactive(&self) -> bool {
+        self.session.is_none() || self.menu_open
+    }
+
+    fn ui_visible(&self) -> bool {
+        self.ui_interactive() || Instant::now() < self.hint_until
+    }
+
+    fn window(&self) -> Option<Arc<Window>> {
+        self.renderer.as_ref().map(|r| r.window.clone())
+    }
+
+    fn redraw(&self) {
+        if let Some(r) = &self.renderer {
+            r.window.request_redraw();
+        }
+    }
+
+    fn discover(&mut self) {
+        if self.discovering {
+            return;
+        }
+        self.discovering = true;
+        self.last_discover = Instant::now();
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let found = config::discover(proto::DEFAULT_PORT, Duration::from_millis(1200));
+            let _ = proxy.send_event(UserEvent::Discovered(found));
+        });
+    }
+
+    fn start_connect(&mut self, h: SavedHost) {
+        let Some(key) = h.key() else {
+            self.banner = Some(("This saved Mac has a broken key. Forget it and pair again.".into(), true));
+            return;
+        };
+        self.sid += 1;
+        let sid = self.sid;
+        self.connecting = Some((sid, h.name.clone()));
+        self.banner = None;
+        let s = &self.cfg.settings;
+        let opts = Options {
+            bitrate_kbps: s.bitrate_mbps * 1000,
+            fps: s.fps,
+            fec_pct: s.fec_pct,
+            view_only: s.view_only,
+            drop_pct: self.args.drop_pct,
+        };
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let r = net::connect(&h.addr, &key, &h.device_id(), &opts).map_err(|e| format!("{e:#}"));
+            let _ = proxy.send_event(UserEvent::Connected(sid, r));
+        });
+        self.redraw();
+    }
+
+    fn submit_pair(&mut self) {
+        let Some(p) = &mut self.pair else { return };
+        if p.busy {
+            return;
+        }
+        p.busy = true;
+        p.error = None;
+        let (addr, code, name) = (p.addr.clone(), p.code.clone(), config::device_name());
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let r = net::pair(&addr, &code, &name)
+                .map(|(sa, p)| SavedHost {
+                    name: p.host_name,
+                    addr: sa.to_string(),
+                    device_id: proto::pair::hex(&p.device_id),
+                    key: proto::pair::hex(&p.key),
+                    last_used: 0,
+                })
+                .map_err(|e| {
+                    let t = format!("{e:#}");
+                    if t.contains("wrong code") || t.contains("code") && t.contains("wrong") {
+                        "Wrong code. Check the code on the Mac and try again.".to_string()
+                    } else if t.contains("6 digits") {
+                        "The code has 6 digits.".to_string()
+                    } else {
+                        format!("Pairing failed. Make sure the Mac shows a pairing code (menu bar icon > Pair New Device). ({t})")
+                    }
+                });
+            let _ = proxy.send_event(UserEvent::Paired(r));
+        });
+    }
+
+    fn end_session(&mut self, banner: Option<(String, bool)>) {
+        if let Some(s) = self.session.take() {
+            s.conn.close();
+            if s.we_went_fullscreen {
+                if let Some(w) = self.window() {
+                    w.set_fullscreen(None);
+                }
+            }
+        }
+        self.menu_open = false;
+        self.mods_down = [false; 3];
+        if let Some(r) = &mut self.renderer {
+            r.clear_video();
+            r.window.set_title("Yansi");
+            r.window.set_cursor_visible(true);
+        }
+        if banner.is_some() {
+            self.banner = banner;
+        }
+        self.redraw();
+    }
+
+    fn toggle_fullscreen(&mut self) {
+        if let Some(w) = self.window() {
+            let fs = w.fullscreen().is_some();
+            w.set_fullscreen(if fs { None } else { Some(Fullscreen::Borderless(None)) });
+            if !fs {
+                self.hint_until = Instant::now() + Duration::from_secs(4);
+            }
+            if let Some(s) = &mut self.session {
+                s.we_went_fullscreen = !fs;
+            }
+        }
+    }
+
+    fn set_menu(&mut self, open: bool) {
+        if self.menu_open == open {
+            return;
+        }
+        self.menu_open = open;
+        // The Mac must not keep keys pressed while we talk to the menu.
+        if open {
+            if let Some(s) = &self.session {
+                let _ = s.conn.ctrl.send(Msg::ReleaseAll);
+            }
+        }
+        self.mods_down = [false; 3];
+        self.redraw();
+    }
+
+    fn run_actions(&mut self) {
+        let actions = std::mem::take(&mut self.actions);
+        for a in actions {
+            match a {
+                Action::Connect(i) => {
+                    if let Some(h) = self.cfg.hosts.get(i).cloned() {
+                        self.start_connect(h);
+                    }
+                }
+                Action::CancelConnect => {
+                    self.sid += 1;
+                    self.connecting = None;
+                }
+                Action::Forget(i) => {
+                    if i < self.cfg.hosts.len() {
+                        self.cfg.hosts.remove(i);
+                        self.cfg.save();
+                    }
+                    self.confirm_forget = None;
+                }
+                Action::OpenPair { name, addr } => {
+                    self.pair = Some(PairDialog { name, addr, code: String::new(), busy: false, error: None, focus: true });
+                }
+                Action::SubmitPair => self.submit_pair(),
+                Action::Discover => self.discover(),
+                Action::Disconnect => self.end_session(None),
+                Action::SetBitrate(kbps) => self.send_ctrl(Msg::SetBitrate { kbps }),
+                Action::ToggleFullscreen => self.toggle_fullscreen(),
+                Action::CloseMenu => self.set_menu(false),
+                Action::SaveConfig => self.cfg.save(),
+            }
+        }
+    }
+
+    /// Control messages that are allowed even in view-only mode.
+    fn send_ctrl(&self, m: Msg) {
+        if let Some(s) = &self.session {
+            let _ = s.conn.ctrl.send(m);
+        }
+    }
+
+    fn update_stats(&mut self) {
+        let Some(s) = &self.session else { return };
         let secs = self.stat_t.elapsed().as_secs_f64();
         if secs < 1.0 {
             return;
         }
-        let rx = self.stats.rx_bytes.load(Ordering::Relaxed);
-        let lost = self.stats.frames_lost.load(Ordering::Relaxed);
-        let fec = self.stats.fec_recovered.load(Ordering::Relaxed);
-        let rtt = self.stats.rtt_us.load(Ordering::Relaxed) as f64 / 1000.0;
-        let fps = self.shown as f64 / secs;
-        let mbps = (rx - self.last_rx_bytes) as f64 * 8.0 / secs / 1e6;
-        let lat = if self.shown > 0 { self.lat_sum_us as f64 / self.shown as f64 / 1000.0 } else { 0.0 };
-        let dec = if self.shown > 0 { self.dec_sum_us as f64 / self.shown as f64 / 1000.0 } else { 0.0 };
+        let st = &s.conn.stats;
+        let rx = st.rx_bytes.load(Ordering::Relaxed);
+        let lost = st.frames_lost.load(Ordering::Relaxed);
+        let fec = st.fec_recovered.load(Ordering::Relaxed);
+        let n = self.shown.max(1) as f64;
+        self.live = Live {
+            fps: self.shown as f64 / secs,
+            mbps: (rx - self.last_rx_bytes) as f64 * 8.0 / secs / 1e6,
+            rtt_ms: st.rtt_us.load(Ordering::Relaxed) as f64 / 1000.0,
+            latency_ms: if self.shown > 0 { self.lat_sum_us as f64 / n / 1000.0 } else { 0.0 },
+            decode_ms: if self.shown > 0 { self.dec_sum_us as f64 / n / 1000.0 } else { 0.0 },
+            lost: lost - self.last_lost,
+            fec: fec - self.last_fec,
+        };
         let title = format!(
-            "Yansi  {}x{}  {fps:.0} fps  {mbps:.1} Mbps  rtt {rtt:.1} ms  latency ~{lat:.0} ms  decode {dec:.1} ms  fec {}  lost {}",
-            self.host_size.0,
-            self.host_size.1,
-            fec - self.last_fec,
-            lost - self.last_lost
+            "Yansi - {}  {}x{}  {:.0} fps  {:.1} Mbit/s  rtt {:.1} ms",
+            s.name, s.conn.width, s.conn.height, self.live.fps, self.live.mbps, self.live.rtt_ms
         );
-        println!("{title}");
         if let Some(r) = &self.renderer {
             r.window.set_title(&title);
         }
@@ -162,73 +357,48 @@ impl App {
         self.last_lost = lost;
         self.last_fec = fec;
     }
-}
 
-impl ApplicationHandler<UserEvent> for App {
-    fn resumed(&mut self, el: &ActiveEventLoop) {
-        if self.renderer.is_some() {
-            return;
-        }
-        let (w, h) = self.host_size;
-        let mut attrs = Window::default_attributes()
-            .with_title("Yansi")
-            .with_inner_size(winit::dpi::PhysicalSize::new(w.min(1600), h.min(900)));
-        if self.args.fullscreen {
-            attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
-        }
-        let window = Arc::new(el.create_window(attrs).expect("window"));
-        match Renderer::new(window, self.args.vsync) {
-            Ok(r) => self.renderer = Some(r),
-            Err(e) => {
-                self.error = Some(format!("GPU init failed: {e:#}"));
-                el.exit();
+    fn paint(&mut self) {
+        let Some(window) = self.window() else { return };
+        let frame = self.latest.lock().unwrap().take();
+        if let (Some(f), Some(r)) = (&frame, &mut self.renderer) {
+            if self.session.is_some() {
+                r.upload(f);
             }
         }
+        let ui = if self.ui_visible() {
+            let raw = self.egui_state.as_mut().unwrap().take_egui_input(&window);
+            let ctx = self.egui_ctx.clone();
+            let out = ctx.run_ui(raw, |ui| ui::draw(self, ui));
+            self.egui_state.as_mut().unwrap().handle_platform_output(&window, out.platform_output);
+            let delay = out.viewport_output.get(&egui::ViewportId::ROOT).map(|v| v.repaint_delay).unwrap_or(Duration::MAX);
+            if delay.is_zero() {
+                window.request_redraw();
+            } else if delay < Duration::from_secs(3600) {
+                self.next_repaint = Some(Instant::now() + delay);
+            }
+            let prims = ctx.tessellate(out.shapes, out.pixels_per_point);
+            Some(UiPaint { prims, textures: out.textures_delta, ppp: out.pixels_per_point })
+        } else {
+            None
+        };
+        if let Some(r) = &mut self.renderer {
+            r.draw(ui);
+        }
+        if let Some(f) = frame {
+            if let Some(s) = &self.session {
+                let off = s.conn.stats.clock_offset_us.load(Ordering::Relaxed);
+                self.lat_sum_us += proto::now_us() as i64 - (f.capture_us as i64 - off);
+                self.dec_sum_us += f.decode_us;
+                self.shown += 1;
+            }
+        }
+        self.update_stats();
+        self.run_actions();
     }
 
-    fn user_event(&mut self, el: &ActiveEventLoop, ev: UserEvent) {
-        match ev {
-            UserEvent::Frame => {
-                if let Some(r) = &self.renderer {
-                    r.window.request_redraw();
-                }
-            }
-            UserEvent::Closed => {
-                self.error = Some("connection to host lost".into());
-                el.exit();
-            }
-        }
-    }
-
-    fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+    fn forward_input(&mut self, el: &ActiveEventLoop, event: &WindowEvent) {
         match event {
-            WindowEvent::CloseRequested => el.exit(),
-            WindowEvent::Resized(s) => {
-                if let Some(r) = &mut self.renderer {
-                    r.resize(s.width, s.height);
-                    r.window.request_redraw();
-                }
-            }
-            WindowEvent::RedrawRequested => {
-                let frame = self.latest.lock().unwrap().take();
-                let Some(r) = &mut self.renderer else { return };
-                if let Some(f) = frame {
-                    r.upload(&f);
-                    r.draw();
-                    let off = self.stats.clock_offset_us.load(Ordering::Relaxed);
-                    let capture_client = f.capture_us as i64 - off;
-                    self.lat_sum_us += proto::now_us() as i64 - capture_client;
-                    self.dec_sum_us += f.decode_us;
-                    self.shown += 1;
-                } else {
-                    r.draw();
-                }
-                self.update_title();
-            }
-            WindowEvent::Focused(false) => {
-                self.mods_down = [false; 3];
-                self.send(Msg::ReleaseAll);
-            }
             WindowEvent::CursorMoved { position, .. } => {
                 let Some(r) = &self.renderer else { return };
                 let (x, y, w, h) = r.video_rect();
@@ -245,56 +415,271 @@ impl ApplicationHandler<UserEvent> for App {
                     MouseButton::Middle => BTN_MIDDLE,
                     _ => return,
                 };
-                self.send(Msg::MouseButton { button: b, down: state == ElementState::Pressed });
+                self.send(Msg::MouseButton { button: b, down: *state == ElementState::Pressed });
             }
             WindowEvent::MouseWheel { delta, .. } => match delta {
-                MouseScrollDelta::LineDelta(x, y) => self.send(Msg::Scroll { dx: x, dy: y, pixels: false }),
-                MouseScrollDelta::PixelDelta(p) => {
-                    self.send(Msg::Scroll { dx: p.x as f32, dy: p.y as f32, pixels: true })
-                }
+                MouseScrollDelta::LineDelta(x, y) => self.send(Msg::Scroll { dx: *x, dy: *y, pixels: false }),
+                MouseScrollDelta::PixelDelta(p) => self.send(Msg::Scroll { dx: p.x as f32, dy: p.y as f32, pixels: true }),
             },
             WindowEvent::KeyboardInput { event, .. } => {
                 let PhysicalKey::Code(code) = event.physical_key else { return };
                 let down = event.state == ElementState::Pressed;
-                match code {
-                    KeyCode::ControlLeft | KeyCode::ControlRight => self.mods_down[0] = down,
-                    KeyCode::AltLeft | KeyCode::AltRight => self.mods_down[1] = down,
-                    KeyCode::ShiftLeft | KeyCode::ShiftRight => self.mods_down[2] = down,
-                    _ => {}
-                }
-                // Client hotkeys: Ctrl+Alt+Shift + F (fullscreen) / Q (quit).
-                if down && self.hotkey() {
-                    match code {
-                        KeyCode::KeyF => {
-                            if let Some(r) = &self.renderer {
-                                let fs = r.window.fullscreen().is_some();
-                                r.window.set_fullscreen(if fs { None } else { Some(Fullscreen::Borderless(None)) });
-                            }
-                            return;
-                        }
-                        KeyCode::KeyQ => {
-                            self.send(Msg::ReleaseAll);
-                            el.exit();
-                            return;
-                        }
-                        _ => {}
-                    }
+                if self.hotkey_key(code, down) {
+                    return;
                 }
                 let Some(mut mac) = keymap::mac_keycode(code) else { return };
-                if self.args.swap_ctrl_cmd {
+                if self.cfg.settings.swap_ctrl_cmd {
                     mac = keymap::swap_ctrl_cmd(mac);
                 }
-                if self.args.iso_swap {
+                if self.cfg.settings.iso_swap {
                     mac = keymap::iso_swap(mac);
                 }
                 self.send(Msg::Key { keycode: mac, down });
             }
             _ => {}
         }
+        let _ = el;
+    }
+
+    /// Ctrl+Alt+Shift + M (menu) / F (fullscreen) / Q (disconnect). True if handled.
+    fn hotkey_key(&mut self, code: KeyCode, down: bool) -> bool {
+        match code {
+            KeyCode::ControlLeft | KeyCode::ControlRight => self.mods_down[0] = down,
+            KeyCode::AltLeft | KeyCode::AltRight => self.mods_down[1] = down,
+            KeyCode::ShiftLeft | KeyCode::ShiftRight => self.mods_down[2] = down,
+            _ => {}
+        }
+        if !(down && self.hotkey()) {
+            return false;
+        }
+        match code {
+            KeyCode::KeyM => {
+                let open = !self.menu_open;
+                self.set_menu(open);
+                true
+            }
+            KeyCode::KeyF => {
+                self.toggle_fullscreen();
+                true
+            }
+            KeyCode::KeyQ => {
+                self.end_session(None);
+                true
+            }
+            _ => false,
+        }
     }
 }
 
-fn spawn_decoder(conn_frames: std::sync::mpsc::Receiver<proto::fec::Frame>, ctrl: Sender<Msg>, latest: Arc<Mutex<Option<YuvFrame>>>, proxy: EventLoopProxy<UserEvent>, stats: Arc<Stats>) {
+impl ApplicationHandler<UserEvent> for App {
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        if self.renderer.is_some() {
+            return;
+        }
+        let attrs = Window::default_attributes()
+            .with_title("Yansi")
+            .with_inner_size(winit::dpi::LogicalSize::new(980.0, 680.0))
+            .with_min_inner_size(winit::dpi::LogicalSize::new(560.0, 420.0));
+        let window = Arc::new(el.create_window(attrs).expect("window"));
+        match Renderer::new(window.clone(), self.cfg.settings.vsync) {
+            Ok(r) => self.renderer = Some(r),
+            Err(e) => {
+                fatal(&format!("GPU init failed: {e:#}"));
+                el.exit();
+                return;
+            }
+        }
+        self.egui_state = Some(egui_winit::State::new(
+            self.egui_ctx.clone(),
+            egui::ViewportId::ROOT,
+            &window,
+            Some(window.scale_factor() as f32),
+            None,
+            Some(8192),
+        ));
+        window.request_redraw();
+    }
+
+    fn user_event(&mut self, el: &ActiveEventLoop, ev: UserEvent) {
+        let _ = el;
+        match ev {
+            UserEvent::Frame => self.redraw(),
+            UserEvent::Closed(sid) => {
+                if self.session.as_ref().is_some_and(|s| s.sid == sid) {
+                    let name = self.session.as_ref().unwrap().name.clone();
+                    self.end_session(Some((format!("Connection to {name} was lost."), true)));
+                }
+            }
+            UserEvent::Connected(sid, r) => {
+                let current = self.connecting.as_ref().is_some_and(|(g, _)| *g == sid);
+                let name = self.connecting.as_ref().map(|(_, n)| n.clone()).unwrap_or_default();
+                match r {
+                    Ok(conn) if current => {
+                        self.connecting = None;
+                        self.begin_session(sid, name, conn);
+                    }
+                    Ok(conn) => conn.close(),
+                    Err(e) if current => {
+                        self.connecting = None;
+                        self.banner = Some((format!("Could not connect to {name}: {e}"), true));
+                    }
+                    Err(_) => {}
+                }
+                self.redraw();
+            }
+            UserEvent::Paired(r) => {
+                match r {
+                    Ok(h) => {
+                        self.pair = None;
+                        self.banner = Some((format!("Paired with {}.", h.name), false));
+                        self.cfg.upsert(h.clone());
+                        self.start_connect(h);
+                    }
+                    Err(e) => {
+                        if let Some(p) = &mut self.pair {
+                            p.busy = false;
+                            p.error = Some(e);
+                            p.code.clear();
+                            p.focus = true;
+                        }
+                    }
+                }
+                self.redraw();
+            }
+            UserEvent::Discovered(list) => {
+                self.discovering = false;
+                self.discovered = list;
+                // Saved Macs found at a new address (DHCP) follow it.
+                // Only when the saved address no longer answers under that name.
+                let mut changed = false;
+                for h in &mut self.cfg.hosts {
+                    if h.device_id == proto::pair::hex(&[0u8; 16]) {
+                        continue;
+                    }
+                    let seen: Vec<_> = self.discovered.iter().filter(|(_, n)| *n == h.name).map(|(a, _)| *a).collect();
+                    if !seen.is_empty() && !seen.iter().any(|a| Some(a.ip()) == h.ip()) {
+                        h.addr = seen[0].to_string();
+                        changed = true;
+                    }
+                }
+                if changed {
+                    self.cfg.save();
+                }
+                self.redraw();
+            }
+        }
+    }
+
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        if self.session.is_none() && self.renderer.is_some() && self.last_discover.elapsed() > Duration::from_secs(15) {
+            self.discover();
+        }
+        if let Some(t) = self.next_repaint {
+            if Instant::now() >= t {
+                self.next_repaint = None;
+                self.redraw();
+            }
+        }
+        // Wake for the hint fading, delayed egui repaints and periodic discovery.
+        let mut wake = Instant::now() + Duration::from_secs(5);
+        if let Some(t) = self.next_repaint {
+            wake = wake.min(t);
+        }
+        if self.session.is_some() && Instant::now() < self.hint_until {
+            wake = wake.min(self.hint_until);
+        }
+        el.set_control_flow(ControlFlow::WaitUntil(wake));
+    }
+
+    fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        let Some(window) = self.window() else { return };
+        // Geometry/focus always reach egui; input only when the UI is interactive.
+        let is_input = matches!(
+            event,
+            WindowEvent::CursorMoved { .. }
+                | WindowEvent::MouseInput { .. }
+                | WindowEvent::MouseWheel { .. }
+                | WindowEvent::KeyboardInput { .. }
+                | WindowEvent::Ime(_)
+                | WindowEvent::ModifiersChanged(_)
+                | WindowEvent::CursorLeft { .. }
+                | WindowEvent::CursorEntered { .. }
+        );
+        if !is_input || self.ui_interactive() {
+            if let Some(st) = &mut self.egui_state {
+                let r = st.on_window_event(&window, &event);
+                if r.repaint {
+                    window.request_redraw();
+                }
+            }
+        }
+        match &event {
+            WindowEvent::CloseRequested => {
+                self.end_session(None);
+                el.exit();
+            }
+            WindowEvent::Resized(s) => {
+                if let Some(r) = &mut self.renderer {
+                    r.resize(s.width, s.height);
+                }
+                window.request_redraw();
+            }
+            WindowEvent::RedrawRequested => self.paint(),
+            WindowEvent::Focused(false) => {
+                self.mods_down = [false; 3];
+                self.send(Msg::ReleaseAll);
+            }
+            _ => {}
+        }
+        if self.session.is_some() {
+            if self.menu_open {
+                // Hotkeys and Esc still work with the menu open.
+                if let WindowEvent::KeyboardInput { event: k, .. } = &event {
+                    if let PhysicalKey::Code(code) = k.physical_key {
+                        let down = k.state == ElementState::Pressed;
+                        if !self.hotkey_key(code, down) && down && code == KeyCode::Escape {
+                            self.set_menu(false);
+                        }
+                    }
+                }
+            } else {
+                self.forward_input(el, &event);
+            }
+        }
+    }
+}
+
+impl App {
+    fn begin_session(&mut self, sid: u64, name: String, mut conn: Conn) {
+        let frames = std::mem::replace(&mut conn.frames, std::sync::mpsc::channel().1);
+        spawn_decoder(sid, frames, conn.ctrl.clone(), self.latest.clone(), self.proxy.clone(), conn.stats.clone());
+        if let Some(h) = self.cfg.hosts.iter_mut().find(|h| h.name == name) {
+            h.last_used = proto::now_us() / 1_000_000;
+        }
+        self.cfg.save();
+        let mut fs = false;
+        if self.cfg.settings.fullscreen {
+            if let Some(w) = self.window() {
+                if w.fullscreen().is_none() {
+                    w.set_fullscreen(Some(Fullscreen::Borderless(None)));
+                    fs = true;
+                }
+            }
+        }
+        self.session = Some(Session { conn, sid, name, started: Instant::now(), we_went_fullscreen: fs });
+        self.banner = None;
+        self.hint_until = Instant::now() + Duration::from_secs(5);
+        self.stat_t = Instant::now();
+        self.shown = 0;
+        self.last_rx_bytes = 0;
+        self.last_lost = 0;
+        self.last_fec = 0;
+        self.live = Live::default();
+        self.redraw();
+    }
+}
+
+fn spawn_decoder(sid: u64, conn_frames: std::sync::mpsc::Receiver<proto::fec::Frame>, ctrl: Sender<Msg>, latest: Arc<Mutex<Option<YuvFrame>>>, proxy: EventLoopProxy<UserEvent>, stats: Arc<Stats>) {
     std::thread::spawn(move || {
         use openh264::formats::YUVSource;
         net::boost_thread();
@@ -302,7 +687,7 @@ fn spawn_decoder(conn_frames: std::sync::mpsc::Receiver<proto::fec::Frame>, ctrl
             Ok(d) => d,
             Err(e) => {
                 eprintln!("decoder init failed: {e}");
-                let _ = proxy.send_event(UserEvent::Closed);
+                let _ = proxy.send_event(UserEvent::Closed(sid));
                 return;
             }
         };
@@ -312,13 +697,13 @@ fn spawn_decoder(conn_frames: std::sync::mpsc::Receiver<proto::fec::Frame>, ctrl
                 Ok(f) => f,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     if stats.closed.load(Ordering::SeqCst) {
-                        let _ = proxy.send_event(UserEvent::Closed);
+                        let _ = proxy.send_event(UserEvent::Closed(sid));
                         return;
                     }
                     continue;
                 }
                 Err(_) => {
-                    let _ = proxy.send_event(UserEvent::Closed);
+                    let _ = proxy.send_event(UserEvent::Closed(sid));
                     return;
                 }
             };
@@ -357,39 +742,59 @@ fn spawn_decoder(conn_frames: std::sync::mpsc::Receiver<proto::fec::Frame>, ctrl
 }
 
 fn run() -> Result<()> {
-    let mut args = Args::parse();
-    apply_config_file(&mut args);
-    let key_ok = args.key.as_deref().is_some_and(|k| proto::parse_key(k).is_ok());
-    if args.host.is_none() || !key_ok {
-        let (h, k) = setup::run(args.host.clone(), args.key.clone())?;
-        args.host = Some(h);
-        args.key = Some(k);
-    }
-    let host = args.host.clone().context("no host")?;
-    let key = proto::parse_key(args.key.as_deref().context("no key")?)?;
-    let opts = Options {
-        bitrate_kbps: args.bitrate.unwrap_or(40) * 1000,
-        fps: args.fps.unwrap_or(60),
-        fec_pct: args.fec.unwrap_or(10),
-        view_only: args.view_only,
-        drop_pct: args.drop_pct,
-    };
-    let mut conn = net::connect(&host, &key, &opts)?;
-    println!("connected to {host}: {}x{}", conn.width, conn.height);
-
+    let args = Args::parse();
+    let mut cfg = Config::load();
     let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
     event_loop.set_control_flow(ControlFlow::Wait);
-    let latest = Arc::new(Mutex::new(None));
-    let frames = std::mem::replace(&mut conn.frames, std::sync::mpsc::channel().1);
-    spawn_decoder(frames, conn.ctrl.clone(), latest.clone(), event_loop.create_proxy(), conn.stats.clone());
+    let proxy = event_loop.create_proxy();
+    let egui_ctx = egui::Context::default();
+    ui::setup_style(&egui_ctx);
+
+    // Command line shortcuts: `yansi HOST --code 123456` pairs; `yansi HOST --key HEX` uses a master key.
+    let mut initial_connect = None;
+    let mut initial_pair = None;
+    if let Some(h) = &args.host {
+        if let Some(code) = &args.code {
+            initial_pair = Some((h.clone(), code.clone()));
+        } else if let Some(k) = &args.key {
+            let key = proto::parse_key(k)?;
+            initial_connect = Some(SavedHost {
+                name: h.clone(),
+                addr: h.clone(),
+                device_id: proto::pair::hex(&[0u8; 16]),
+                key: proto::pair::hex(&key),
+                last_used: 0,
+            });
+        } else if let Some(saved) = cfg.hosts.iter().find(|x| x.name.eq_ignore_ascii_case(h) || x.addr == *h) {
+            initial_connect = Some(saved.clone());
+        }
+    }
+    cfg.settings.fps = cfg.settings.fps.clamp(15, 240);
+
     let mut app = App {
-        args: args.clone(),
-        ctrl: conn.ctrl.clone(),
-        stats: conn.stats.clone(),
-        host_size: (conn.width, conn.height),
-        conn: Some(conn),
-        latest,
+        cfg,
+        args,
         renderer: None,
+        egui_ctx,
+        egui_state: None,
+        proxy,
+        sid: 0,
+        session: None,
+        connecting: None,
+        latest: Arc::new(Mutex::new(None)),
+        discovered: Vec::new(),
+        discovering: false,
+        last_discover: Instant::now() - Duration::from_secs(60),
+        add_addr: String::new(),
+        pair: None,
+        banner: None,
+        confirm_forget: None,
+        show_settings: false,
+        actions: Vec::new(),
+        menu_open: false,
+        hint_until: Instant::now(),
+        live: Live::default(),
+        next_repaint: None,
         shown: 0,
         lat_sum_us: 0,
         dec_sum_us: 0,
@@ -398,23 +803,29 @@ fn run() -> Result<()> {
         last_lost: 0,
         last_fec: 0,
         mods_down: [false; 3],
-        error: None,
     };
-    event_loop.run_app(&mut app)?;
-    let _ = app.ctrl.send(Msg::ReleaseAll);
-    drop(app.conn.take());
-    std::thread::sleep(Duration::from_millis(50));
-    if let Some(e) = app.error {
-        anyhow::bail!(e);
+    if let Some(h) = initial_connect {
+        app.start_connect(h);
+    } else if let Some((addr, code)) = initial_pair {
+        app.pair = Some(PairDialog { name: addr.clone(), addr, code, busy: false, error: None, focus: false });
+        app.submit_pair();
     }
+    app.discover();
+    event_loop.run_app(&mut app)?;
+    app.end_session(None);
+    std::thread::sleep(Duration::from_millis(50));
     Ok(())
+}
+
+fn fatal(text: &str) {
+    eprintln!("yansi: {text}");
+    #[cfg(windows)]
+    message_box(text);
 }
 
 fn main() {
     if let Err(e) = run() {
-        eprintln!("yansi: {e:#}");
-        #[cfg(windows)]
-        message_box(&format!("{e:#}"));
+        fatal(&format!("{e:#}"));
         std::process::exit(1);
     }
 }

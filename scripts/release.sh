@@ -15,13 +15,12 @@ RUSTFLAGS="--remap-path-prefix=$HOME=~" cargo build --release -p host -p client 
 
 W=$OUT/yansi-$V-windows-x64; mkdir -p $W
 cp dist/windows/yansi.exe $W/
-cp packaging/yansi.cfg.example $W/yansi.cfg
 cp packaging/README-windows.txt $W/README.txt
 (cd $OUT && zip -q -r yansi-$V-windows-x64.zip yansi-$V-windows-x64)
+cp dist/windows/yansi.exe $OUT/yansi-$V-windows-x64.exe
 
 M=$OUT/yansi-$V-macos-arm64; mkdir -p $M
 cp target/release/yansi $M/
-cp packaging/yansi.cfg.example $M/yansi.cfg.example
 (cd $OUT && tar czf yansi-$V-macos-arm64.tar.gz yansi-$V-macos-arm64)
 
 H=$OUT/yansi-host-$V-macos-arm64; mkdir -p $H/scripts
@@ -30,8 +29,15 @@ cp scripts/install_host.sh scripts/uninstall_host.sh scripts/make_signing_identi
 cp packaging/README-host.txt $H/README.txt
 (cd $OUT && tar czf yansi-host-$V-macos-arm64.tar.gz yansi-host-$V-macos-arm64)
 
-(cd $OUT && shasum -a 256 *.zip *.tar.gz > SHA256SUMS.txt)
+(cd $OUT && shasum -a 256 *.zip *.tar.gz *.exe > SHA256SUMS.txt)
 # Guard: no pairing key may ever end up in an artifact.
 KEYFILE="$HOME/Library/Application Support/Yansi/key"
 if [[ -f "$KEYFILE" ]] && grep -rqF "$(cat "$KEYFILE")" $OUT; then echo "ERROR: pairing key found in artifacts"; exit 1; fi
+# Same for paired-device keys.
+DEVS="$HOME/Library/Application Support/Yansi/devices.json"
+if [[ -f "$DEVS" ]]; then
+  for k in $(grep -oE '"key": "[0-9a-f]{64}"' "$DEVS" | grep -oE '[0-9a-f]{64}'); do
+    if grep -rqF "$k" $OUT; then echo "ERROR: device key found in artifacts"; exit 1; fi
+  done
+fi
 ls -la $OUT

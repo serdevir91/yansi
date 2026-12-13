@@ -8,9 +8,10 @@
 pub mod crypto;
 pub mod fec;
 pub mod msg;
+pub mod pair;
 
 pub const MAGIC: &[u8; 4] = b"YNSI";
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 pub const DEFAULT_PORT: u16 = 9300;
 
 /// Wall clock in microseconds since UNIX epoch.

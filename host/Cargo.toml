@@ -1,6 +1,6 @@
 [package]
 name = "host"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 
 [dependencies]
@@ -9,8 +9,14 @@ anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
 core-foundation = "0.10"
 core-graphics = { version = "0.25", features = ["highsierra"] }
-proto = { version = "0.1.0", path = "../proto" }
+proto = { version = "0.2.0", path = "../proto" }
 screencapturekit = "12.0.2"
+eframe = "0.38"
+tray-icon = "0.28"
+serde_json = "1.0.157"
+winit = "0.30"
+if-addrs = "0.16"
+serde = { version = "1.0.230", features = ["derive"] }
 
 [[bin]]
 name = "yansi-host"

@@ -21,6 +21,22 @@ pub fn pick_display(index: usize) -> Result<DisplayInfo> {
     Ok(DisplayInfo { display_id: d.display_id() })
 }
 
+/// Human-readable list of displays, in ScreenCaptureKit order (index = setting).
+pub fn list_displays() -> Vec<String> {
+    let Ok(content) = SCShareableContent::get() else { return Vec::new() };
+    let main = core_graphics::display::CGDisplay::main().id;
+    content
+        .displays()
+        .iter()
+        .enumerate()
+        .map(|(i, d)| {
+            let cg = core_graphics::display::CGDisplay::new(d.display_id());
+            let tag = if d.display_id() == main { " (main)" } else { "" };
+            format!("Display {} - {}x{}{tag}", i + 1, cg.pixels_wide(), cg.pixels_high())
+        })
+        .collect()
+}
+
 impl Capture {
     /// `on_frame(pixel_buffer)` runs on a ScreenCaptureKit dispatch queue for
     /// every frame whose content changed. The pointer is borrowed for the call.

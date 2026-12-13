@@ -30,6 +30,24 @@ pub struct Conn {
     pub ctrl: Sender<Msg>,
     pub frames: Receiver<Frame>,
     pub stats: Arc<Stats>,
+    tcp: TcpStream,
+}
+
+impl Conn {
+    /// End the session: all worker threads stop and the host sees the TCP close.
+    pub fn close(&self) {
+        let _ = self.ctrl.send(Msg::ReleaseAll);
+        std::thread::sleep(Duration::from_millis(30));
+        self.stats.closed.store(true, Ordering::SeqCst);
+        let _ = self.tcp.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+impl Drop for Conn {
+    fn drop(&mut self) {
+        self.stats.closed.store(true, Ordering::SeqCst);
+        let _ = self.tcp.shutdown(std::net::Shutdown::Both);
+    }
 }
 
 pub struct Options {
@@ -40,7 +58,9 @@ pub struct Options {
     pub drop_pct: u8,
 }
 
-pub fn connect(host: &str, key: &[u8; 32], o: &Options) -> Result<Conn> {
+/// "ip", "ip:port", "name" or "[v6]:port" -> socket address (default port 9300).
+pub fn resolve(host: &str) -> Result<SocketAddr> {
+    let host = host.trim();
     let host = if host.contains(':') && !host.starts_with('[') && host.matches(':').count() == 1 {
         host.to_string()
     } else if host.starts_with('[') {
@@ -48,11 +68,34 @@ pub fn connect(host: &str, key: &[u8; 32], o: &Options) -> Result<Conn> {
     } else {
         format!("{host}:{}", proto::DEFAULT_PORT)
     };
-    let addr: SocketAddr = host.to_socket_addrs()?.next().context("cannot resolve host")?;
-    let mut tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(4)).with_context(|| format!("connect {addr}"))?;
+    host.to_socket_addrs()
+        .with_context(|| format!("cannot find {host}"))?
+        .next()
+        .with_context(|| format!("cannot find {host}"))
+}
+
+fn open_tcp(addr: SocketAddr) -> Result<TcpStream> {
+    let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(4))
+        .with_context(|| format!("cannot reach {addr} (is Yansi Host running? firewall?)"))?;
     tcp.set_nodelay(true)?;
     tcp.set_read_timeout(Some(Duration::from_secs(5)))?;
-    let (cn, hn) = crypto::client_handshake(&mut tcp)?;
+    Ok(tcp)
+}
+
+/// Pair with a host using the 6-digit code it shows. Returns the resolved address too.
+pub fn pair(host: &str, code: &str, device_name: &str) -> Result<(SocketAddr, proto::pair::Paired)> {
+    let addr = resolve(host)?;
+    let mut tcp = open_tcp(addr)?;
+    tcp.set_read_timeout(Some(Duration::from_secs(20)))?;
+    crypto::client_handshake(&mut tcp, crypto::MODE_PAIR, &crypto::MASTER_DEVICE)?;
+    let p = proto::pair::client_pair(&mut tcp, code, device_name)?;
+    Ok((addr, p))
+}
+
+pub fn connect(host: &str, key: &[u8; 32], device_id: &[u8; 16], o: &Options) -> Result<Conn> {
+    let addr = resolve(host)?;
+    let mut tcp = open_tcp(addr)?;
+    let (cn, hn) = crypto::client_handshake(&mut tcp, crypto::MODE_SESSION, device_id)?;
     let keys = SessionKeys::derive(key, &cn, &hn);
     let mut writer = SealedWriter::new(tcp.try_clone()?, keys.client_to_host.clone());
     let mut reader = SealedReader::new(tcp.try_clone()?, keys.host_to_client.clone());
@@ -61,7 +104,7 @@ pub fn connect(host: &str, key: &[u8; 32], o: &Options) -> Result<Conn> {
         Ok(Ok(Msg::Welcome { width, height, udp_port, session })) => (width, height, udp_port, session),
         Ok(Ok(Msg::Bye { reason })) => bail!("host refused: {reason}"),
         Ok(_) => bail!("unexpected reply from host"),
-        Err(_) => bail!("host closed the connection (wrong key?)"),
+        Err(_) => bail!("the Mac did not accept this computer. It may have been removed there: pair again."),
     };
     tcp.set_read_timeout(Some(Duration::from_secs(10)))?;
 
@@ -158,7 +201,7 @@ pub fn connect(host: &str, key: &[u8; 32], o: &Options) -> Result<Conn> {
         std::thread::spawn(move || video_rx(udp, h2c, stats, ctrl, frame_tx, drop_pct));
     }
 
-    Ok(Conn { width: width as u32, height: height as u32, ctrl: ctrl_tx, frames: frame_rx, stats })
+    Ok(Conn { width: width as u32, height: height as u32, ctrl: ctrl_tx, frames: frame_rx, stats, tcp })
 }
 
 fn video_rx(udp: UdpSocket, h2c: ChaCha20Poly1305, stats: Arc<Stats>, ctrl: Sender<Msg>, out: Sender<Frame>, drop_pct: u8) {

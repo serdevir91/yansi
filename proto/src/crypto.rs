@@ -62,12 +62,20 @@ pub fn random_nonce() -> [u8; 32] {
     n
 }
 
-/// Client side of the plaintext nonce exchange. Returns (client_nonce, host_nonce).
-pub fn client_handshake(s: &mut TcpStream) -> Result<([u8; 32], [u8; 32])> {
+pub const MODE_SESSION: u8 = 0;
+pub const MODE_PAIR: u8 = 1;
+/// Device id of the shared "master" key (`yansi-host key`), for manual setups.
+pub const MASTER_DEVICE: [u8; 16] = [0; 16];
+const HELLO_LEN: usize = 4 + 2 + 1 + 16 + 32;
+
+/// Client side of the plaintext opening. Returns (client_nonce, host_nonce).
+pub fn client_handshake(s: &mut TcpStream, mode: u8, device_id: &[u8; 16]) -> Result<([u8; 32], [u8; 32])> {
     let cn = random_nonce();
-    let mut hello = Vec::with_capacity(38);
+    let mut hello = Vec::with_capacity(HELLO_LEN);
     hello.extend_from_slice(MAGIC);
     hello.extend_from_slice(&VERSION.to_le_bytes());
+    hello.push(mode);
+    hello.extend_from_slice(device_id);
     hello.extend_from_slice(&cn);
     s.write_all(&hello)?;
     let mut resp = [0u8; 38];
@@ -77,17 +85,24 @@ pub fn client_handshake(s: &mut TcpStream) -> Result<([u8; 32], [u8; 32])> {
     }
     let v = u16::from_le_bytes([resp[4], resp[5]]);
     if v != VERSION {
-        bail!("protocol version mismatch (host {v}, client {VERSION})");
+        bail!("version mismatch: host speaks protocol {v}, this app {VERSION}. Update both sides.");
     }
     let mut hn = [0u8; 32];
     hn.copy_from_slice(&resp[6..]);
     Ok((cn, hn))
 }
 
-/// Host side of the plaintext nonce exchange. Returns (client_nonce, host_nonce).
-pub fn host_handshake(s: &mut TcpStream) -> Result<([u8; 32], [u8; 32])> {
-    let mut req = [0u8; 38];
-    s.read_exact(&mut req)?;
+pub struct HostHello {
+    pub mode: u8,
+    pub device_id: [u8; 16],
+    pub client_nonce: [u8; 32],
+    pub host_nonce: [u8; 32],
+}
+
+/// Host side of the plaintext opening.
+pub fn host_handshake(s: &mut TcpStream) -> Result<HostHello> {
+    let mut req = [0u8; HELLO_LEN];
+    s.read_exact(&mut req[..6])?;
     if &req[..4] != MAGIC {
         bail!("bad magic");
     }
@@ -97,13 +112,22 @@ pub fn host_handshake(s: &mut TcpStream) -> Result<([u8; 32], [u8; 32])> {
     resp.extend_from_slice(MAGIC);
     resp.extend_from_slice(&VERSION.to_le_bytes());
     resp.extend_from_slice(&hn);
-    s.write_all(&resp)?;
     if v != VERSION {
+        s.write_all(&resp)?;
         bail!("client protocol version {v} != {VERSION}");
     }
+    s.read_exact(&mut req[6..])?;
+    s.write_all(&resp)?;
+    let mut device_id = [0u8; 16];
+    device_id.copy_from_slice(&req[7..23]);
     let mut cn = [0u8; 32];
-    cn.copy_from_slice(&req[6..]);
-    Ok((cn, hn))
+    cn.copy_from_slice(&req[23..]);
+    Ok(HostHello { mode: req[6], device_id, client_nonce: cn, host_nonce: hn })
+}
+
+/// Constant-time equality for secrets.
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 /// Encrypted, length-prefixed message stream over TCP (one direction).

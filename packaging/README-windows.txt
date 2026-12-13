@@ -1,13 +1,14 @@
 Yansi client for Windows
 
-1. On the Mac, install Yansi Host (see the project README).
+1. On the Mac, install Yansi Host (see the project README). It lives in the menu bar.
 2. Double-click yansi.exe. Windows SmartScreen may warn about an unsigned program:
-   More info > Run anyway. Allow it on Private networks if the firewall asks.
-3. First start: a setup window lists the Macs it finds on your network and asks for
-   the pairing key. On the Mac run in Terminal:
-     "$HOME/Applications/Yansi Host.app/Contents/MacOS/yansi-host" key
-   and paste the key (right-click pastes). Both are saved in yansi.cfg.
+   More info > Run anyway. When the firewall asks, allow Yansi on Private networks
+   (needed to find the Mac and to receive the picture).
+3. Your Mac appears under "Macs on this network". Click Pair.
+   On the Mac: menu-bar icon > Pair New Device. Type the 6-digit code it shows.
+   Done: from now on click Connect.
 
-Hotkeys: Ctrl+Alt+Shift+F fullscreen, Ctrl+Alt+Shift+Q quit.
-The title bar shows fps, Mbit/s, round-trip time, latency and decode time.
-Keep yansi.cfg private: the key lets anyone on your network control your Mac.
+While connected: Ctrl+Alt+Shift+M opens the menu (stats, bitrate, disconnect),
+Ctrl+Alt+Shift+F toggles fullscreen, Ctrl+Alt+Shift+Q disconnects.
+Settings (bitrate, frame rate, keyboard) are in the Settings panel of the start screen.
+Saved Macs and settings: %APPDATA%\Yansi\client.json (keep it private).

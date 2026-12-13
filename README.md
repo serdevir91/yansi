@@ -5,8 +5,9 @@ The Mac streams its screen as hardware-encoded H.264. You control it from a Wind
 (or another Mac) with mouse and keyboard. It works like Parsec, but there is no account,
 no cloud relay and no third-party server: the client connects straight to your Mac.
 
-> **Status: v0.1, early.** The video and input path works. Audio, clipboard sync and
-> hardware decoding on Windows are not done yet (see [Roadmap](#roadmap)).
+> **Status: v0.2, early.** Video, input, a settings window on both sides and pairing with a
+> 6-digit code work. Audio, clipboard sync and hardware decoding on Windows are not done yet
+> (see [Roadmap](#roadmap)).
 
 ## Features
 
@@ -16,8 +17,13 @@ no cloud relay and no third-party server: the client connects straight to your M
 - **High bitrate on Wi-Fi.** Packets are paced so Wi-Fi queues don't overflow. Reed-Solomon
   forward error correction rebuilds lost packets without a round trip. If a frame still can't
   be rebuilt, the client asks for a fresh keyframe instead of showing a corrupted picture.
-- **Encrypted and authenticated.** A 256-bit pairing key secures the session.
-  All traffic, video and input alike, is encrypted with ChaCha20-Poly1305.
+- **Easy, safe pairing.** The Mac shows a 6-digit code, you type it on the other computer.
+  The code is checked with SPAKE2 (a password-authenticated key exchange), so it is never sent
+  and cannot be guessed offline. Each paired device gets its own 256-bit key, and you can
+  remove a device at any time. All traffic, video and input alike, is encrypted with
+  ChaCha20-Poly1305.
+- **No terminal needed.** The Mac side is a menu-bar app with a settings window. The client
+  has a start screen that finds Macs on your network, pairs, connects and holds all settings.
 - **Full control.** Mouse, double-click, drag, scroll (wheel and touchpad) and keyboard.
   Keys are sent by physical position, so any layout works when both sides use the same one.
   An optional Ctrl↔Cmd swap helps Windows users.
@@ -42,20 +48,24 @@ no cloud relay and no third-party server: the client connects straight to your M
 Read this before you install. The host lets a remote machine **see your screen and control
 your Mac**.
 
-- The host does nothing until a client proves it has the pairing key. Without the key a
-  connection learns nothing and is dropped. At most 4 unauthenticated connections are kept,
-  and each failed attempt waits 1 second.
-- The key is stored only on the Mac at `~/Library/Application Support/Yansi/key`, mode `0600`.
-  On the client it lives in `yansi.cfg`. **Treat it like a password.** Anyone with the key who
-  can reach port 9300 can control your Mac.
-- If you think the key leaked, run `yansi-host rotate-key`. Old clients stop working at once.
+- **Pairing.** A device is accepted only after someone at the Mac clicks *Pair New Device*
+  and types the code shown there on the other computer. The code is valid for 2 minutes and
+  pairing stops after 3 wrong codes. SPAKE2 means a listener on the network learns nothing
+  about the code, and a wrong guess costs a full new attempt.
+- **Per-device keys.** Pairing gives the device its own random 256-bit key. The Mac keeps the
+  list in `~/Library/Application Support/Yansi/devices.json` (mode `0600`); the client keeps
+  its keys in `client.json` (`%APPDATA%\Yansi\` on Windows). Removing a device in the Mac's
+  window ends its session at once and locks it out.
+- The host does nothing for a connection that cannot prove a valid key. At most 4
+  unauthenticated connections are kept, and each failed attempt waits 1 second.
 - **Use it on networks you trust (home LAN, or a VPN such as Tailscale/WireGuard).**
-  Do **not** forward port 9300 on your router to the internet.
-- Use `--bind <LAN-IP>` to listen on one network interface only.
-- The client has a `--view-only` mode that never sends input.
-- The host runs as your user (a LaunchAgent), not as root. It needs the **Screen Recording**
-  and **Accessibility** permissions, and you can withdraw them at any time in
-  System Settings.
+  Do **not** forward port 9300 on your router to the internet. You can make the host listen
+  on one address only and turn off LAN discovery in its window.
+- The client has a *View only* setting that never sends input.
+- The host runs as your user, not as root. It needs the **Screen Recording** and
+  **Accessibility** permissions, and you can withdraw them at any time in System Settings.
+- Older 0.1 clients used one shared master key. It is off by default in 0.2; you can turn it
+  on under *Advanced* in the Mac's window if you need it.
 
 ## Requirements
 
@@ -70,7 +80,7 @@ your Mac**.
 ### 1. Mac (host)
 
 Download `yansi-host-<version>-macos-arm64.tar.gz` from
-[Releases](../../releases), then:
+[Releases](../../releases), then in Terminal:
 
 ```sh
 tar xzf yansi-host-*-macos-arm64.tar.gz
@@ -82,89 +92,85 @@ The script:
 
 - creates a local self-signed code-signing identity in its own keychain, so macOS keeps your
   permission choices across updates; nothing is uploaded anywhere,
-- installs `~/Applications/Yansi Host.app`,
-- starts it as a LaunchAgent, which runs at login and restarts if it stops. The log is
-  `~/Library/Logs/yansi-host.log`.
+- installs `~/Applications/Yansi Host.app` and starts it. It lives in the menu bar, starts at
+  login (switch this off in its window) and is restarted if it crashes. The log is
+  `~/Library/Logs/yansi-host.log`,
+- opens the Yansi Host window.
 
-Then, in **System Settings > Privacy & Security**:
+In the window, the **Permissions** card shows what is missing. Click *Open Settings* next to
+**Screen Recording** and **Accessibility**, switch *Yansi Host* on, then click
+*Restart Yansi Host*. If the macOS **firewall** is on, allow incoming connections for
+Yansi Host.
 
-1. **Screen Recording:** turn on *Yansi Host*.
-2. **Accessibility:** turn on *Yansi Host*. Use `+` to add `~/Applications/Yansi Host.app`
-   if it is not listed.
-3. If the macOS **firewall** is on: **Network > Firewall > Options** → add *Yansi Host* →
-   *Allow incoming connections*.
-
-Print the pairing key:
-
-```sh
-"$HOME/Applications/Yansi Host.app/Contents/MacOS/yansi-host" key
-```
-
-Find the Mac's IP address in **System Settings > Wi-Fi (or Ethernet) > Details**. Setting a
-DHCP reservation on your router keeps this address from changing.
+The window also holds every host setting: display, resolution, Mac cursor, packet pacing,
+LAN discovery, port and listen address, start at login, paired devices and the log.
+Closing the window keeps Yansi running in the menu bar.
 
 ### 2. Windows (client)
 
-1. Download `yansi-<version>-windows-x64.zip` from [Releases](../../releases) and extract it.
-2. Double-click `yansi.exe`. SmartScreen warns about unsigned programs: choose
-   *More info > Run anyway*. If the firewall asks, allow *Private networks*.
-3. On first start a setup window lists the Macs running Yansi Host on your network
-   (or asks for the IP address) and asks for the pairing key. Paste it with a right-click.
-   Both are saved to `yansi.cfg` next to the program; edit that file later to change settings.
+1. Download `yansi-<version>-windows-x64.exe` (or the `.zip`) from [Releases](../../releases).
+2. Double-click it. SmartScreen warns about unsigned programs: choose
+   *More info > Run anyway*. When the firewall asks, allow *Private networks*: the client needs
+   it to find the Mac and to receive the picture.
+3. Your Mac appears under **Macs on this network**. Click **Pair**.
+4. On the Mac, click the Yansi icon in the menu bar and choose **Pair New Device**.
+   Type the 6-digit code it shows. The client connects right away.
 
-You can also pass settings on the command line instead of using `yansi.cfg`:
-
-```
-yansi.exe 192.168.1.20 --key <64-hex-key> --bitrate 50 --fps 60
-```
+Next time, just click **Connect**. If the Mac is not found automatically (another subnet, a
+VPN), enter its address under **Add a Mac by address**.
 
 ### macOS client
 
-Use `yansi-<version>-macos-arm64.tar.gz`. It reads `yansi.cfg` from the same folder, or
-takes the same command-line arguments (`YANSI_KEY` also works as an environment variable).
+Use `yansi-<version>-macos-arm64.tar.gz`. It has the same start screen as on Windows.
 
 ## Usage
 
+While connected:
+
 | Hotkey | Action |
 |---|---|
+| `Ctrl+Alt+Shift+M` | Open the menu: live stats, bitrate, keyboard options, fullscreen, disconnect |
 | `Ctrl+Alt+Shift+F` | Toggle fullscreen |
-| `Ctrl+Alt+Shift+Q` | Quit |
+| `Ctrl+Alt+Shift+Q` | Disconnect (back to the start screen) |
 
-The window title shows fps, received Mbit/s, round-trip time, estimated latency
-(capture to display), decode time, frames rebuilt by FEC and frames lost.
+The window title shows fps, received Mbit/s and round-trip time. The menu adds estimated
+latency (capture to display), decode time, frames rebuilt by FEC and frames lost.
 
-### Client options (`yansi.cfg` key or command-line flag)
+### Client settings (start screen > Settings)
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `host` | – | Mac address, `ip` or `ip:port` |
-| `key` | – | Pairing key (64 hex characters) |
-| `bitrate` | 40 (example cfg: 50) | Video bitrate in Mbit/s |
-| `fps` | 60 | Frame rate cap |
-| `fec` | 10 | Extra error-correction packets in %. Raise to 20–30 on a noisy network |
-| `swap_ctrl_cmd` | false | Ctrl acts as Cmd (Ctrl+C/V/Z…) |
-| `iso_swap` | false | Swap the `<>` key and the key under Esc on ISO keyboards |
-| `fullscreen` | false | Start fullscreen |
-| `vsync` | false | Smoother output, about one frame more latency |
-| `--view-only` | off | Watch only, send no input |
+| Bitrate | 40 Mbit/s | Higher is sharper. Can also be changed live from the menu |
+| Frame rate | 60 | 30, 60 or 120 fps |
+| Loss protection | 10 % | Extra error-correction packets. Raise to 20–30 on a noisy network |
+| Ctrl works as Cmd | on (Windows) | Ctrl+C/V/Z… act as Cmd on the Mac |
+| Swap `<>` and the key under Esc | off | For ISO keyboards where these come out wrong |
+| Go fullscreen when connected | off | |
+| VSync | off | Smoother output, about one frame more latency |
+| View only | off | Watch only, send no input |
 
-### Host options
+Command-line shortcuts: `yansi <saved name or address>` connects at once,
+`yansi <address> --code 123456` pairs and connects.
+
+### Host command line
+
+Everything is in the window, but the binary also has a few commands for SSH use:
 
 ```
-yansi-host [--port 9300] [--bind 0.0.0.0] [--display 0] [--scale 1.0] [--show-cursor] [--pace-mbps 0]
-yansi-host key | rotate-key | check | dump <file.h264> --seconds 5
+yansi-host pair        # open a pairing window in the running host and print the code
+yansi-host show        # show the window of the running host
+yansi-host check       # check Screen Recording and Accessibility permissions
+yansi-host --headless  # run without window or menu-bar icon
+yansi-host dump <file.h264> --seconds 5   # capture + encode test, no network
 ```
-
-The installed LaunchAgent runs the host with the default options. To change them, edit
-`ProgramArguments` in `~/Library/LaunchAgents/com.erdevirlabs.yansi.host.plist`.
 
 ## Tips for low latency
 
 - Put the Mac on Ethernet if you can. Then only one Wi-Fi hop is left.
 - Use 5 GHz or 6 GHz Wi-Fi, and stay close to the access point.
-- If you see `lost` counts, raise `fec`. If you see stutter, lower `bitrate`.
+- If the menu shows *lost* frames, raise *Loss protection*. If you see stutter, lower the bitrate.
 - Decode time above about 8 ms on Windows means the CPU decoder is the bottleneck. Lower the
-  bitrate or the host `--scale` (hardware decoding is on the roadmap).
+  bitrate or the host *Resolution* (hardware decoding is on the roadmap).
 
 ## Build from source
 
@@ -182,13 +188,13 @@ rustup target add x86_64-pc-windows-gnu
 cargo test -p proto
 ```
 
-Debug aids: `yansi --view-only --drop-pct 5 127.0.0.1` simulates 5 % packet loss on loopback.
+Debug aid: `yansi 127.0.0.1 --drop-pct 5` simulates 5 % packet loss on loopback.
 `yansi-host dump out.h264` checks capture and encoding without a network.
 
 ## Uninstall
 
 ```sh
-./scripts/uninstall_host.sh          # add --purge to delete the pairing key too
+./scripts/uninstall_host.sh          # add --purge to delete paired devices and settings too
 ```
 
 Then remove *Yansi Host* from Screen Recording and Accessibility in System Settings.

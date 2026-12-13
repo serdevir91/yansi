@@ -2,7 +2,8 @@
 # Install or update Yansi Host on this Mac:
 #   - builds yansi-host (or uses a prebuilt binary passed as $1),
 #   - wraps it in ~/Applications/Yansi Host.app signed with a local identity,
-#   - runs it as a per-user LaunchAgent (starts at login, restarts if it exits).
+#   - runs it as a per-user LaunchAgent (starts at login in the menu bar, restarts after a crash),
+#   - opens the settings window.
 set -euo pipefail
 ROOT=${0:a:h:h}
 APP="$HOME/Applications/Yansi Host.app"
@@ -17,11 +18,13 @@ if [[ -z "$BIN" ]]; then
   BIN="$ROOT/target/release/yansi-host"
 fi
 test -x "$BIN" || { echo "yansi-host binary not found: $BIN"; exit 1; }
+xattr -c "$BIN" 2>/dev/null || true   # downloaded copies carry a quarantine flag
 
 YANSI_SIGNING_DIR="$SIGN_DIR" "$ROOT/scripts/make_signing_identity.sh" >/dev/null
 IDENTITY=$(cat "$SIGN_DIR/identity")
 KC="$SIGN_DIR/yansi.keychain-db"
 
+VER=$("$BIN" --version | awk '{print $2}')
 mkdir -p "$APP/Contents/MacOS"
 cp "$BIN" "$APP/Contents/MacOS/yansi-host"
 xattr -cr "$APP" 2>/dev/null || true
@@ -33,7 +36,7 @@ cat > "$APP/Contents/Info.plist" <<PL
   <key>CFBundleName</key><string>Yansi Host</string>
   <key>CFBundleExecutable</key><string>yansi-host</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.1.1</string>
+  <key>CFBundleShortVersionString</key><string>$VER</string>
   <key>CFBundleVersion</key><string>1</string>
   <key>LSUIElement</key><true/>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
@@ -48,16 +51,25 @@ cat > "$PLIST" <<PL
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>Label</key><string>$LABEL</string>
-  <key>ProgramArguments</key><array><string>$APP/Contents/MacOS/yansi-host</string></array>
+  <key>ProgramArguments</key><array><string>$APP/Contents/MacOS/yansi-host</string><string>--background</string></array>
   <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
   <key>ProcessType</key><string>Interactive</string>
   <key>StandardErrorPath</key><string>$HOME/Library/Logs/yansi-host.log</string>
   <key>StandardOutPath</key><string>$HOME/Library/Logs/yansi-host.log</string>
 </dict></plist>
 PL
 launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
-launchctl bootstrap "gui/$(id -u)" "$PLIST"
-echo "Yansi Host installed: $APP"
+pkill -f "Yansi Host.app/Contents/MacOS/yansi-host" 2>/dev/null || true   # a copy opened by hand
+for _ in {1..25}; do
+  launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1 || break
+  sleep 0.2
+done
+launchctl bootstrap "gui/$(id -u)" "$PLIST" || { sleep 1; launchctl bootstrap "gui/$(id -u)" "$PLIST"; }
+for _ in {1..50}; do
+  "$APP/Contents/MacOS/yansi-host" show 2>/dev/null && break
+  sleep 0.2
+done
+echo "Yansi Host $VER installed: $APP"
+echo "It lives in the menu bar. Click its icon > Pair New Device to connect a computer."
 echo "Log: ~/Library/Logs/yansi-host.log"
-echo "Pairing key: \"$APP/Contents/MacOS/yansi-host\" key"

@@ -1,0 +1,545 @@
+//! Network side of the host: TCP control/pairing, UDP video, capture -> encode -> send.
+
+use crate::state::{log, HostState, SessionInfo};
+use crate::{capture, input, vt};
+use anyhow::{bail, Result};
+use chacha20poly1305::ChaCha20Poly1305;
+use proto::crypto::{self, SealedReader, SealedWriter, SessionKeys, CH_UDP, MODE_PAIR};
+use proto::fec::{self, RsCache, CLEAR_HDR, DISCOVER_LEN, KIND_ANNOUNCE, KIND_DISCOVER, KIND_PUNCH, KIND_VIDEO};
+use proto::msg::Msg;
+use proto::pair;
+use std::ffi::c_void;
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    pub fn CGPreflightScreenCaptureAccess() -> bool;
+    fn CGRequestScreenCaptureAccess() -> bool;
+}
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFRetain(p: *const c_void) -> *const c_void;
+    fn CFRelease(p: *const c_void);
+}
+
+pub fn check_permissions(prompt: bool) -> (bool, bool) {
+    let mut screen = unsafe { CGPreflightScreenCaptureAccess() };
+    if !screen && prompt {
+        screen = unsafe { CGRequestScreenCaptureAccess() };
+    }
+    let ax = input::accessibility_trusted(prompt);
+    (screen, ax)
+}
+
+/// A retained CVPixelBuffer.
+struct Retained(*mut c_void);
+unsafe impl Send for Retained {}
+impl Retained {
+    fn new(p: *mut c_void) -> Self {
+        unsafe { CFRetain(p) };
+        Self(p)
+    }
+}
+impl Drop for Retained {
+    fn drop(&mut self) {
+        unsafe { CFRelease(self.0) };
+    }
+}
+
+/// UDP-side view of the active session.
+struct UdpSession {
+    id: u32,
+    c2h: ChaCha20Poly1305,
+    addr: Option<SocketAddr>,
+    last_counter: Option<u64>,
+    keyframe: Arc<AtomicBool>,
+}
+
+struct Shared {
+    udp: UdpSocket,
+    udp_session: Mutex<Option<UdpSession>>,
+    active: Mutex<Option<(u32, TcpStream)>>,
+    next_id: AtomicU32,
+    /// Connections that have not authenticated yet.
+    pending: AtomicUsize,
+    port: u16,
+    state: Arc<HostState>,
+}
+
+pub fn run(state: Arc<HostState>) -> Result<()> {
+    let set = state.settings.lock().unwrap().clone();
+    let addr = format!("{}:{}", set.bind, set.port);
+    let bound = TcpListener::bind(&addr).and_then(|l| UdpSocket::bind(&addr).map(|u| (l, u)));
+    let (listener, udp) = match bound {
+        Ok(x) => x,
+        Err(e) => {
+            let msg = format!("cannot listen on {addr}: {e}");
+            state.status.lock().unwrap().error = Some(msg.clone());
+            state.notify();
+            bail!(msg);
+        }
+    };
+    set_socket_buffers(&udp);
+    state.status.lock().unwrap().listening = Some(addr.clone());
+    state.notify();
+    log(format!("listening on {addr}"));
+
+    let shared = Arc::new(Shared {
+        udp,
+        udp_session: Mutex::new(None),
+        active: Mutex::new(None),
+        next_id: AtomicU32::new(1),
+        pending: AtomicUsize::new(0),
+        port: set.port,
+        state: state.clone(),
+    });
+    {
+        let sh = shared.clone();
+        *state.kick.lock().unwrap() = Some(Box::new(move || {
+            if let Some((_, s)) = sh.active.lock().unwrap().as_ref() {
+                let _ = s.shutdown(Shutdown::Both);
+            }
+        }));
+    }
+    {
+        let sh = shared.clone();
+        std::thread::spawn(move || udp_rx(sh));
+    }
+
+    for conn in listener.incoming() {
+        let Ok(conn) = conn else { continue };
+        // Bound unauthenticated connections so nobody can exhaust threads.
+        if shared.pending.load(Ordering::SeqCst) >= MAX_PENDING {
+            drop(conn);
+            continue;
+        }
+        shared.pending.fetch_add(1, Ordering::SeqCst);
+        let sh = shared.clone();
+        std::thread::spawn(move || {
+            let peer = conn.peer_addr().ok();
+            if let Err(e) = session(sh, conn) {
+                log(format!("connection {peer:?} ended: {e:#}"));
+            }
+        });
+    }
+    Ok(())
+}
+
+fn set_socket_buffers(s: &UdpSocket) {
+    use std::os::fd::AsRawFd;
+    let size: LibcInt = 4 * 1024 * 1024;
+    unsafe {
+        setsockopt(s.as_raw_fd(), SOL_SOCKET, SO_SNDBUF, &size as *const _ as *const c_void, 4);
+        setsockopt(s.as_raw_fd(), SOL_SOCKET, SO_RCVBUF, &size as *const _ as *const c_void, 4);
+    }
+}
+type LibcInt = i32;
+const SOL_SOCKET: i32 = 0xffff;
+const SO_SNDBUF: i32 = 0x1001;
+const SO_RCVBUF: i32 = 0x1002;
+unsafe extern "C" {
+    fn setsockopt(fd: i32, level: i32, name: i32, value: *const c_void, len: u32) -> i32;
+}
+
+fn udp_rx(sh: Arc<Shared>) {
+    let mut buf = [0u8; 2048];
+    let mut name = sh.state.host_name.clone().into_bytes();
+    name.truncate(DISCOVER_LEN - 5);
+    let mut announce = vec![KIND_ANNOUNCE];
+    announce.extend_from_slice(proto::MAGIC);
+    announce.extend_from_slice(&name);
+    let mut window = (Instant::now(), 0u32);
+    loop {
+        let Ok((n, src)) = sh.udp.recv_from(&mut buf) else { continue };
+        if n >= DISCOVER_LEN && buf[0] == KIND_DISCOVER && &buf[1..5] == proto::MAGIC {
+            if !sh.state.settings.lock().unwrap().discovery {
+                continue;
+            }
+            // At most 20 answers per second.
+            if window.0.elapsed() > Duration::from_secs(1) {
+                window = (Instant::now(), 0);
+            }
+            window.1 += 1;
+            if window.1 <= 20 {
+                let _ = sh.udp.send_to(&announce, src);
+            }
+            continue;
+        }
+        if n < CLEAR_HDR + crypto::TAG_LEN || buf[0] != KIND_PUNCH {
+            continue;
+        }
+        let counter = u64::from_le_bytes(buf[1..9].try_into().unwrap());
+        let mut guard = sh.udp_session.lock().unwrap();
+        let Some(s) = guard.as_mut() else { continue };
+        if s.last_counter.is_some_and(|c| counter <= c) {
+            continue; // replay
+        }
+        let Ok(pt) = crypto::open(&s.c2h, CH_UDP, counter, &buf[..CLEAR_HDR], &buf[CLEAR_HDR..n]) else { continue };
+        if pt.len() < 4 || u32::from_le_bytes(pt[..4].try_into().unwrap()) != s.id {
+            continue;
+        }
+        s.last_counter = Some(counter);
+        if s.addr != Some(src) {
+            log(format!("video -> {src}"));
+            s.addr = Some(src);
+            s.keyframe.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+struct Caffeinate(Option<std::process::Child>);
+impl Caffeinate {
+    fn start() -> Self {
+        // Keep the display awake (and wake it) while a client is connected.
+        Self(std::process::Command::new("/usr/bin/caffeinate").args(["-d", "-i", "-u"]).spawn().ok())
+    }
+}
+impl Drop for Caffeinate {
+    fn drop(&mut self) {
+        if let Some(c) = self.0.as_mut() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+const MAX_PENDING: usize = 4;
+
+/// Decrements the pending-handshake counter once, on auth or on early exit.
+struct PendingGuard<'a>(Option<&'a AtomicUsize>);
+impl PendingGuard<'_> {
+    fn release(&mut self) {
+        if let Some(c) = self.0.take() {
+            c.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+fn session(sh: Arc<Shared>, mut stream: TcpStream) -> Result<()> {
+    let mut pending = PendingGuard(Some(&sh.pending));
+    let peer = stream.peer_addr()?;
+    stream.set_nodelay(true)?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let hs = crypto::host_handshake(&mut stream)?;
+    if hs.mode == MODE_PAIR {
+        return pair_session(&sh, stream, peer);
+    }
+    let Some((psk, device_name)) = sh.state.key_for(&hs.device_id) else {
+        log(format!("rejected {peer}: unknown device"));
+        std::thread::sleep(Duration::from_secs(1));
+        bail!("unknown device");
+    };
+    let keys = SessionKeys::derive(&psk, &hs.client_nonce, &hs.host_nonce);
+    let mut reader = SealedReader::new(stream.try_clone()?, keys.client_to_host.clone());
+    let hello = match reader.recv().and_then(|b| Msg::decode(&b)) {
+        Ok(m @ Msg::Hello { .. }) => m,
+        _ => {
+            log(format!("rejected {peer}: wrong key for {device_name}"));
+            std::thread::sleep(Duration::from_secs(1));
+            bail!("auth failed");
+        }
+    };
+    let Msg::Hello { bitrate_kbps, fps, fec_pct, view_only } = hello else { unreachable!() };
+    pending.release();
+    let fps = fps.clamp(10, 240) as u32;
+    let bitrate_kbps = bitrate_kbps.clamp(1000, 500_000);
+    let fec_pct = fec_pct.min(100);
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    let writer = Arc::new(Mutex::new(SealedWriter::new(stream.try_clone()?, keys.host_to_client.clone())));
+
+    // Take over from any previous client.
+    let id = sh.next_id.fetch_add(1, Ordering::SeqCst);
+    if let Some((old, s)) = sh.active.lock().unwrap().replace((id, stream.try_clone()?)) {
+        log(format!("session {old} replaced"));
+        let _ = s.shutdown(Shutdown::Both);
+    }
+    let keyframe = Arc::new(AtomicBool::new(true));
+    *sh.udp_session.lock().unwrap() = Some(UdpSession {
+        id,
+        c2h: keys.client_to_host.clone(),
+        addr: None,
+        last_counter: None,
+        keyframe: keyframe.clone(),
+    });
+
+    let set = sh.state.settings.lock().unwrap().clone();
+    let display_id = capture::pick_display(set.display)
+        .or_else(|_| capture::pick_display(0))
+        .map(|d| d.display_id)
+        .unwrap_or_else(|_| core_graphics::display::CGDisplay::main().id);
+    let disp = core_graphics::display::CGDisplay::new(display_id);
+    let even = |v: f32| ((v.round() as u32) & !1).max(2);
+    let scale = set.scale.clamp(0.25, 1.0);
+    let width = even(disp.pixels_wide() as f32 * scale);
+    let height = even(disp.pixels_high() as f32 * scale);
+    log(format!(
+        "session {id} {device_name} from {peer}: {width}x{height}@{fps} {:.1} Mbps fec {fec_pct}%{}",
+        bitrate_kbps as f32 / 1000.0,
+        if view_only { " view-only" } else { "" }
+    ));
+    writer.lock().unwrap().send(&Msg::Welcome { width: width as u16, height: height as u16, udp_port: sh.port, session: id }.encode())?;
+
+    sh.state.touch_device(&hs.device_id);
+    sh.state.status.lock().unwrap().session = Some(SessionInfo {
+        id,
+        device: device_name.clone(),
+        peer: peer.ip().to_string(),
+        width,
+        height,
+        fps,
+        since: Instant::now(),
+    });
+    sh.state.notify();
+    let _awake = Caffeinate::start();
+    let opts = StreamOpts { display_id, width, height, fps, bitrate_kbps, fec_pct, view_only, show_cursor: set.show_cursor, pace_mbps: set.pace_mbps };
+    let result = stream_session(&sh, id, &mut reader, &writer, opts, keyframe, keys.host_to_client.clone());
+    {
+        let mut st = sh.state.status.lock().unwrap();
+        if st.session.as_ref().is_some_and(|s| s.id == id) {
+            st.session = None;
+            st.stats.clear();
+        }
+    }
+    sh.state.notify();
+
+    // Cleanup if we are still the active session.
+    let mut act = sh.active.lock().unwrap();
+    if act.as_ref().is_some_and(|(a, _)| *a == id) {
+        *act = None;
+        let mut u = sh.udp_session.lock().unwrap();
+        if u.as_ref().is_some_and(|u| u.id == id) {
+            *u = None;
+        }
+    }
+    log(format!("session {id} closed"));
+    result
+}
+
+struct StreamOpts {
+    display_id: u32,
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate_kbps: u32,
+    fec_pct: u8,
+    view_only: bool,
+    show_cursor: bool,
+    pace_mbps: u32,
+}
+
+fn pair_session(sh: &Arc<Shared>, mut stream: TcpStream, peer: SocketAddr) -> Result<()> {
+    let Some(code) = sh.state.active_code() else {
+        log(format!("pairing attempt from {peer} while pairing is off"));
+        std::thread::sleep(Duration::from_secs(1));
+        bail!("pairing is not open");
+    };
+    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+    match pair::host_pair(&mut stream, &code, &sh.state.host_name)? {
+        pair::HostPairResult::Paired { name, device_id, key } => {
+            sh.state.add_device(name.clone(), device_id, key);
+            sh.state.cancel_pairing();
+            sh.state.set_notice(format!("Paired with {name}"));
+            log(format!("paired new device {name} from {peer}"));
+        }
+        pair::HostPairResult::WrongCode => {
+            log(format!("wrong pairing code from {peer}"));
+            sh.state.pairing_failed();
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+    Ok(())
+}
+
+fn stream_session(
+    sh: &Arc<Shared>,
+    id: u32,
+    reader: &mut SealedReader,
+    writer: &Arc<Mutex<SealedWriter>>,
+    o: StreamOpts,
+    keyframe: Arc<AtomicBool>,
+    h2c: ChaCha20Poly1305,
+) -> Result<()> {
+    let StreamOpts { display_id, width, height, fps, bitrate_kbps, fec_pct, view_only, show_cursor, pace_mbps } = o;
+    let (tx, rx) = mpsc::channel::<vt::EncodedFrame>();
+    let encoder = Arc::new(vt::Encoder::new(width, height, fps, bitrate_kbps * 1000, tx)?);
+    let stop = Arc::new(AtomicBool::new(false));
+    let bitrate = Arc::new(AtomicU32::new(bitrate_kbps));
+
+    // Sender: packetise, seal, pace.
+    let sender = {
+        let sh = sh.clone();
+        let bitrate = bitrate.clone();
+        let cipher = h2c.clone();
+        std::thread::spawn(move || send_loop(sh, id, rx, cipher, fec_pct, bitrate, pace_mbps))
+    };
+
+    let last_pb: Arc<Mutex<Option<Retained>>> = Arc::new(Mutex::new(None));
+    let last_encode = Arc::new(Mutex::new(Instant::now()));
+    let refine = Arc::new(AtomicU32::new(0));
+
+    let cap = {
+        let enc = encoder.clone();
+        let kf = keyframe.clone();
+        let last_pb = last_pb.clone();
+        let last_encode = last_encode.clone();
+        let refine = refine.clone();
+        capture::Capture::start(display_id, width, height, fps, show_cursor, move |pb| {
+            let force = kf.swap(false, Ordering::SeqCst);
+            enc.encode(pb, proto::now_us(), force);
+            *last_pb.lock().unwrap() = Some(Retained::new(pb));
+            *last_encode.lock().unwrap() = Instant::now();
+            refine.store(0, Ordering::SeqCst);
+        })?
+    };
+
+    // Pump: keyframes and quality refinement while the screen is static.
+    let pump = {
+        let enc = encoder.clone();
+        let kf = keyframe.clone();
+        let stop = stop.clone();
+        let last_pb = last_pb.clone();
+        let last_encode = last_encode.clone();
+        let refine = refine.clone();
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(10));
+                let idle = last_encode.lock().unwrap().elapsed();
+                let want_kf = kf.load(Ordering::SeqCst) && idle > Duration::from_millis(30);
+                let want_refine = idle > Duration::from_millis(150) && refine.load(Ordering::SeqCst) < 2;
+                if !(want_kf || want_refine) {
+                    continue;
+                }
+                let guard = last_pb.lock().unwrap();
+                let Some(pb) = guard.as_ref() else { continue };
+                let force = want_kf && kf.swap(false, Ordering::SeqCst);
+                enc.encode(pb.0, proto::now_us(), force);
+                drop(guard);
+                if !force {
+                    refine.fetch_add(1, Ordering::SeqCst);
+                }
+                *last_encode.lock().unwrap() = Instant::now();
+            }
+        })
+    };
+
+    let mut inj = input::Injector::new(display_id);
+    let res: Result<()> = loop {
+        let m = match reader.recv().and_then(|b| Msg::decode(&b)) {
+            Ok(m) => m,
+            Err(e) => break Err(e),
+        };
+        match m {
+            Msg::Ping { client_us } => {
+                let _ = writer.lock().unwrap().send(&Msg::Pong { client_us, host_us: proto::now_us() }.encode());
+            }
+            Msg::RequestKeyframe => keyframe.store(true, Ordering::SeqCst),
+            Msg::SetBitrate { kbps } => {
+                let kbps = kbps.clamp(1000, 500_000);
+                bitrate.store(kbps, Ordering::SeqCst);
+                encoder.set_bitrate(kbps * 1000);
+                log(format!("bitrate -> {:.1} Mbps", kbps as f32 / 1000.0));
+            }
+            _ if view_only => {}
+            Msg::MouseMove { x, y } => inj.mouse_move(x, y),
+            Msg::MouseButton { button, down } => inj.mouse_button(button, down),
+            Msg::Scroll { dx, dy, pixels } => inj.scroll(dx, dy, pixels),
+            Msg::Key { keycode, down } => inj.key(keycode, down),
+            Msg::ReleaseAll => inj.release_all(),
+            _ => {}
+        }
+    };
+    inj.release_all();
+    stop.store(true, Ordering::SeqCst);
+    drop(cap);
+    let _ = pump.join();
+    *last_pb.lock().unwrap() = None;
+    drop(encoder);
+    let _ = sender.join();
+    res
+}
+
+fn send_loop(
+    sh: Arc<Shared>,
+    id: u32,
+    rx: mpsc::Receiver<vt::EncodedFrame>,
+    h2c: ChaCha20Poly1305,
+    fec_pct: u8,
+    bitrate_kbps: Arc<AtomicU32>,
+    pace_mbps: u32,
+) {
+    let mut rs = RsCache::default();
+    let mut counter: u64 = 0;
+    let mut frame_id: u32 = 0;
+    let mut tokens: f64 = 0.0;
+    let mut last_refill = Instant::now();
+    let (mut st_frames, mut st_bytes, mut st_kf, mut st_enc_us) = (0u64, 0u64, 0u64, 0u64);
+    let mut st_t = Instant::now();
+    let stats_bytes = AtomicU64::new(0);
+    while let Ok(f) = rx.recv() {
+        let addr = sh.udp_session.lock().unwrap().as_ref().filter(|s| s.id == id).and_then(|s| s.addr);
+        let Some(addr) = addr else { continue };
+        frame_id = frame_id.wrapping_add(1);
+        st_enc_us += proto::now_us().saturating_sub(f.capture_us);
+        let flags = if f.keyframe { fec::FLAG_KEYFRAME } else { 0 };
+        let pkts = fec::packetize(&mut rs, frame_id, flags, f.capture_us, &f.data, fec_pct);
+        let pace_bps = match pace_mbps {
+            0 => (bitrate_kbps.load(Ordering::Relaxed) as f64 * 1000.0 * 4.0).max(250e6),
+            m => m as f64 * 1e6,
+        };
+        let rate = pace_bps / 8.0; // bytes per second
+        let burst = 48.0 * 1250.0;
+        for p in pkts {
+            let mut dg = Vec::with_capacity(CLEAR_HDR + p.len() + crypto::TAG_LEN);
+            dg.push(KIND_VIDEO);
+            dg.extend_from_slice(&counter.to_le_bytes());
+            let ct = crypto::seal(&h2c, CH_UDP, counter, &dg[..CLEAR_HDR], &p);
+            counter += 1;
+            dg.extend_from_slice(&ct);
+            // Token-bucket pacing so Wi-Fi queues don't overflow on big frames.
+            loop {
+                let now = Instant::now();
+                tokens = (tokens + now.duration_since(last_refill).as_secs_f64() * rate).min(burst);
+                last_refill = now;
+                if tokens >= dg.len() as f64 {
+                    break;
+                }
+                let wait = (dg.len() as f64 - tokens) / rate;
+                if wait > 0.0005 {
+                    std::thread::sleep(Duration::from_secs_f64(wait));
+                } else {
+                    std::hint::spin_loop();
+                }
+            }
+            tokens -= dg.len() as f64;
+            let _ = sh.udp.send_to(&dg, addr);
+            stats_bytes.fetch_add(dg.len() as u64, Ordering::Relaxed);
+        }
+        st_frames += 1;
+        st_bytes += f.data.len() as u64;
+        st_kf += f.keyframe as u64;
+        if st_t.elapsed() >= Duration::from_secs(2) {
+            let secs = st_t.elapsed().as_secs_f64();
+            let line = format!(
+                "{:.0} fps · {:.1} Mbit/s · encode {:.1} ms · {} keyframes",
+                st_frames as f64 / secs,
+                st_bytes as f64 * 8.0 / secs / 1e6,
+                st_enc_us as f64 / st_frames.max(1) as f64 / 1000.0,
+                st_kf
+            );
+            sh.state.status.lock().unwrap().stats = line;
+            sh.state.notify();
+            st_t = Instant::now();
+            (st_frames, st_bytes, st_kf, st_enc_us) = (0, 0, 0, 0);
+        }
+    }
+}
+
