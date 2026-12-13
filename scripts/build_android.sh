@@ -1,6 +1,8 @@
 #!/bin/zsh
-# Build the Android client: Rust JNI library (arm64, armv7, x86_64) + APK.
-#   scripts/build_android.sh [debug|release]   -> dist/android/yansi-<version>.apk
+# Build the Android client: Rust JNI library (arm64, armv7, x86_64) + APK or AAB.
+#   scripts/build_android.sh [release|debug]   -> dist/android/yansi-<version>.apk  (github flavor, self-updating)
+#   scripts/build_android.sh play              -> dist/android/yansi-<version>-play.aab  (Google Play flavor)
+#   scripts/build_android.sh playdebug         -> dist/android/yansi-<version>-play-debug.apk
 set -euo pipefail
 ROOT=${0:a:h:h}
 MODE=${1:-release}
@@ -31,11 +33,21 @@ done
 cd android
 export JAVA_HOME=${JAVA_HOME:-/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home}
 echo "sdk.dir=$SDK" > local.properties
-TASK=assembleRelease; [[ $MODE == debug ]] && TASK=assembleDebug
-./gradlew -q $TASK
 V=$(grep -m1 'versionName' app/build.gradle.kts | sed -E 's/.*"(.*)".*/\1/')
 mkdir -p "$ROOT/dist/android"
-cp app/build/outputs/apk/$MODE/app-$MODE.apk "$ROOT/dist/android/yansi-$V.apk"
+case $MODE in
+  play)
+    ./gradlew -q bundlePlayRelease
+    cp app/build/outputs/bundle/playRelease/app-play-release.aab "$ROOT/dist/android/yansi-$V-play.aab"
+    echo "built dist/android/yansi-$V-play.aab"; exit 0 ;;
+  playdebug)
+    ./gradlew -q assemblePlayDebug
+    cp app/build/outputs/apk/play/debug/app-play-debug.apk "$ROOT/dist/android/yansi-$V-play-debug.apk"
+    echo "built dist/android/yansi-$V-play-debug.apk"; exit 0 ;;
+  debug) ./gradlew -q assembleGithubDebug ;;
+  *) ./gradlew -q assembleGithubRelease ;;
+esac
+cp app/build/outputs/apk/github/$MODE/app-github-$MODE.apk "$ROOT/dist/android/yansi-$V.apk"
 # AGP drops the v1 (JAR) signature for minSdk >= 24; some phone installers still want it and
 # report a v2-only APK as "invalid". Re-sign with v1 + v2 + v3 (password via env, never argv).
 if [[ $MODE == release && -f keystore.properties ]]; then

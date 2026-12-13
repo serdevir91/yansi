@@ -38,6 +38,26 @@ class Store(ctx: Context) {
         get() = p.getBoolean("auto_update", true)
         set(v) = p.edit().putBoolean("auto_update", v).apply()
 
+    /** "system", "light", "dark" or "amoled". */
+    var theme: String
+        get() = p.getString("theme", "system") ?: "system"
+        set(v) = p.edit().putString("theme", v).apply()
+    /** Index into [Palette.ACCENTS]; 0 is free, the others come with Yansi Supporter. */
+    var accent: Int
+        get() = p.getInt("accent", 0)
+        set(v) = p.edit().putInt("accent", v).apply()
+    /** Cached Supporter entitlement, so it also works offline. */
+    var supporter: Boolean
+        get() = p.getBoolean("supporter", false)
+        set(v) = p.edit().putBoolean("supporter", v).apply()
+    /** Successful connections, for the one-time review prompt. */
+    var sessions: Int
+        get() = p.getInt("sessions", 0)
+        set(v) = p.edit().putInt("sessions", v).apply()
+    var reviewAsked: Boolean
+        get() = p.getBoolean("review_asked", false)
+        set(v) = p.edit().putBoolean("review_asked", v).apply()
+
     fun hosts(): MutableList<SavedHost> {
         val arr = JSONArray(p.getString("hosts", "[]"))
         return MutableList(arr.length()) { i ->

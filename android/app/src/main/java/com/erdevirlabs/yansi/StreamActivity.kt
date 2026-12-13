@@ -144,6 +144,7 @@ class StreamActivity : Activity() {
                     Native.close(h)
                 } else {
                     handle = h
+                    store.sessions = store.sessions + 1 // review prompt milestone
                     root.removeView(connecting)
                     video.setHostSize(Native.width(h), Native.height(h))
                     maybeStart()
@@ -294,7 +295,7 @@ class StreamActivity : Activity() {
             elevation = dp(6f)
         }
         toolbar.addView(pill("Keyboard", 0xFF4C8DFF.toInt()) { toggleKeyboard() })
-        toolbar.addView(pill("Copy") { combo(Keys.CMD, 0x08); toast("Copied on the Mac") })
+        toolbar.addView(pill("Copy") { combo(Keys.CMD, 0x08); toast("Copied on the computer") })
         toolbar.addView(pill("Paste") { pushPhoneClipboard(); ui.postDelayed({ combo(Keys.CMD, 0x09) }, 150) })
         modeButton = pill(if (store.trackpad) "Trackpad" else "Touch") {
             store.trackpad = !store.trackpad

@@ -172,6 +172,13 @@ Use `yansi-<version>-macos-arm64.tar.gz`. It has the same start screen as on Win
 
 ### Android client
 
+**Google Play:** *Yansi Remote Desktop* (`com.erdevirlabs.yansi`) is in closed testing on Google
+Play. The Play build updates through Google Play and offers an optional *Yansi Supporter*
+purchase (extra accent colours; every feature stays free). The Play build and the GitHub APK are
+signed with different keys, so uninstall one before installing the other.
+
+**APK from GitHub:**
+
 1. Download `yansi-<version>-android.apk` from [Releases](../../releases) on the phone and open
    it. Allow installing from this source when Android asks. The APK runs on 64-bit and 32-bit
    ARM phones and on x86_64 (emulators, some tablets), Android 8.0 or newer.

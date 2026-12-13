@@ -3,7 +3,6 @@ package com.erdevirlabs.yansi
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
-import android.content.pm.PackageInstaller
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -29,59 +28,83 @@ import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 
-class MainActivity : Activity() {
+class MainActivity : Activity(), ExtrasHost {
     private lateinit var store: Store
     private val ui = Handler(Looper.getMainLooper())
     private lateinit var list: LinearLayout
     private var discovered: List<Pair<String, String>> = emptyList() // (addr, name)
     private var discovering = false
     private var banner: Pair<String, Boolean>? = null
-    private var update: Updater.Release? = null
-    private var updateStatus: String? = null // download progress text
-    private var pendingApk: java.io.File? = null // waiting for "install unknown apps"
+    private lateinit var updates: AppUpdates
+    private lateinit var supporter: Supporter
     private var helpOpen = false
 
+    /** Current colours, set by [Palette.apply] (theme + accent). */
     companion object {
-        const val BG = 0xFF0F1115.toInt()
-        const val CARD = 0xFF1A1D24.toInt()
-        const val CARD_HI = 0xFF232731.toInt()
-        const val LINE = 0xFF2C313C.toInt()
-        const val ACCENT = 0xFF4C8DFF.toInt()
-        const val TEXT = 0xFFF1F3F7.toInt()
-        const val DIM = 0xFF98A0AE.toInt()
-        const val OK = 0xFF3DD68C.toInt()
-        const val WARN = 0xFFFFB547.toInt()
-        const val BAD = 0xFFFF6464.toInt()
+        var BG = 0xFF0F1115.toInt()
+        var CARD = 0xFF1A1D24.toInt()
+        var CARD_HI = 0xFF232731.toInt()
+        var LINE = 0xFF2C313C.toInt()
+        var ACCENT = 0xFF4C8DFF.toInt()
+        var TEXT = 0xFFF1F3F7.toInt()
+        var DIM = 0xFF98A0AE.toInt()
+        var OK = 0xFF3DD68C.toInt()
+        var WARN = 0xFFFFB547.toInt()
+        var BAD = 0xFFFF6464.toInt()
     }
+
+    private val dialogTheme get() =
+        if (Palette.light) android.R.style.Theme_DeviceDefault_Light_Dialog_Alert else android.R.style.Theme_DeviceDefault_Dialog_Alert
+
+    /** Translucent tint of a colour, for banners and pills. */
+    private fun tint(c: Int, alpha: Int) = (c and 0x00FFFFFF) or (alpha shl 24)
+
+    override fun refresh() { if (!isFinishing) render() }
+    override fun showBanner(msg: String, err: Boolean) { banner = Pair(msg, err); refresh() }
 
     private fun dp(v: Float) = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, resources.displayMetrics).toInt()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         store = Store(this)
+        Palette.apply(this, store)
         window.statusBarColor = BG
         window.navigationBarColor = BG
+        @Suppress("DEPRECATION")
+        if (Palette.light) window.decorView.systemUiVisibility =
+            View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or (if (Build.VERSION.SDK_INT >= 26) View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR else 0)
+        if (demo) store.saveHosts(listOf(
+            SavedHost("Studio MacBook Pro", "192.168.1.20:9300", "demo", "demo", 2, "a".repeat(64)),
+            SavedHost("Office PC", "", "demo", "demo", 1, "b".repeat(64))))
+        updates = AppUpdates(this, this)
+        supporter = Supporter(this, this, store)
         list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20f), dp(20f), dp(20f), dp(32f)) }
         val scroll = ScrollView(this).apply { setBackgroundColor(BG); addView(list); fitsSystemWindows = true }
         setContentView(scroll)
         render()
-        handleInstallStatus(intent)
-        if (store.autoUpdate) checkUpdate()
+        updates.onIntent(intent)
+        if (store.autoUpdate) updates.check(false)
+    }
+
+    override fun onDestroy() {
+        updates.close()
+        supporter.close()
+        super.onDestroy()
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        handleInstallStatus(intent)
+        updates.onIntent(intent)
     }
 
     override fun onResume() {
         super.onResume()
-        pendingApk?.let { apk ->
-            if (Build.VERSION.SDK_INT < 26 || packageManager.canRequestPackageInstalls()) { pendingApk = null; installApk(apk) }
-        }
+        updates.onResume()
         render()
         discover()
+        // One review prompt, after the third successful connection (back from a session).
+        if (store.sessions >= 3 && !store.reviewAsked) { store.reviewAsked = true; Rating.ask(this) }
     }
 
     private fun deviceName(): String =
@@ -146,8 +169,13 @@ class MainActivity : Activity() {
     private fun logo() = TextView(this).apply {
         text = "Y"; textSize = 22f; setTextColor(Color.WHITE); gravity = Gravity.CENTER
         typeface = Typeface.DEFAULT_BOLD
-        background = GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(0xFF6AA2FF.toInt(), 0xFF3A5BD9.toInt())).apply { cornerRadius = dp(14f).toFloat() }
+        background = GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(ACCENT, blend(ACCENT, 0xFF000000.toInt(), 0.3f))).apply { cornerRadius = dp(14f).toFloat() }
         layoutParams = LinearLayout.LayoutParams(dp(46f), dp(46f)).apply { marginEnd = dp(14f) }
+    }
+
+    private fun blend(a: Int, b: Int, t: Float): Int {
+        fun ch(sh: Int) = ((((a shr sh) and 0xFF) * (1 - t)) + (((b shr sh) and 0xFF) * t)).toInt() shl sh
+        return 0xFF000000.toInt() or ch(16) or ch(8) or ch(0)
     }
 
     private fun render() {
@@ -155,30 +183,39 @@ class MainActivity : Activity() {
         list.addView(LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
             addView(logo())
-            addView(column(text("Yansi", 26f, bold = true), text("Your Mac, on this phone", 13f, DIM)), LinearLayout.LayoutParams(0, -2, 1f))
+            val title = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                addView(text("Yansi", 26f, bold = true))
+                if (Supporter.SOLD && supporter.owned) addView(pill("Supporter", ACCENT).apply {
+                    (layoutParams as LinearLayout.LayoutParams).apply { marginStart = dp(8f); topMargin = 0 }
+                })
+            }
+            addView(column(title, text("Your computer, on this phone", 13f, DIM)), LinearLayout.LayoutParams(0, -2, 1f))
             addView(button("Settings") { settingsDialog() })
         })
-        update?.let { r ->
+        val upd = updates.status ?: updates.available
+        if (upd != null) {
             list.addView(card(16f).apply {
-                background = rounded(0xFF1B2A45.toInt(), 16f, 0xFF2E4A7A.toInt())
-                val info = column(text("Update available", 15f, bold = true), text(updateStatus ?: "Yansi ${r.version}", 13f, DIM))
-                if (updateStatus != null) addView(info)
-                else addView(row(info, button(if (r.apkUrl != null) "Update" else "Download", true) { startUpdate(r) }))
+                background = rounded(blend(CARD, ACCENT, 0.14f), 16f, tint(ACCENT, 0x66))
+                val info = column(text("Update available", 15f, bold = true), text(upd, 13f, DIM))
+                if (updates.status != null) addView(info)
+                else addView(row(info, button(updates.actionLabel, true) { updates.start() }))
             })
         }
         banner?.let { (msg, err) ->
+            val c = if (err) BAD else OK
             list.addView(card(16f).apply {
-                background = rounded(if (err) 0xFF3A1E22.toInt() else 0xFF17352A.toInt(), 16f, if (err) 0xFF6B2C33.toInt() else 0xFF26604A.toInt())
-                addView(text(msg, 14f, if (err) 0xFFFFC2C2.toInt() else 0xFFB9F5D8.toInt()))
+                background = rounded(blend(CARD, c, 0.14f), 16f, tint(c, 0x66))
+                addView(text(msg, 14f, TEXT))
                 setOnClickListener { banner = null; render() }
             })
         }
 
-        section("Your Macs")
+        section("Your computers")
         val hosts = store.hosts().sortedByDescending { it.lastUsed }
         if (hosts.isEmpty()) list.addView(card().apply {
-            addView(text("No Mac paired yet", 16f, bold = true))
-            addView(text("Install Yansi Host on your Mac, then pair it from the list below.", 13f, DIM).apply { setPadding(0, dp(4f), 0, 0) })
+            addView(text("No computer paired yet", 16f, bold = true))
+            addView(text("Install Yansi Host on your Mac or Windows PC, then pair it from the list below.", 13f, DIM).apply { setPadding(0, dp(4f), 0, 0) })
         })
         for (h in hosts) {
             val here = discovered.any { it.second == h.name || (h.addr.isNotEmpty() && it.first.substringBefore(':') == h.addr.substringBefore(':')) }
@@ -206,9 +243,9 @@ class MainActivity : Activity() {
         val fresh = discovered.filter { d -> hosts.none { it.name == d.second || (it.addr.isNotEmpty() && it.addr.substringBefore(':') == d.first.substringBefore(':')) } }
         if (fresh.isEmpty()) {
             val msg = when {
-                discovering -> "Looking for Macs running Yansi Host..."
-                discovered.isEmpty() -> "No Mac found. Is Yansi Host running on a Mac on this Wi-Fi?"
-                else -> "Every Mac found here is already paired."
+                discovering -> "Looking for computers running Yansi Host..."
+                discovered.isEmpty() -> "Nothing found. Is Yansi Host running on a computer on this Wi-Fi?"
+                else -> "Every computer found here is already paired."
             }
             list.addView(card().apply { addView(text(msg, 14f, DIM)) })
         }
@@ -219,7 +256,7 @@ class MainActivity : Activity() {
             })
         }
 
-        section("Add a Mac")
+        section("Add a computer")
         val edit = EditText(this).apply {
             hint = "IP address or Remote ID"; setTextColor(TEXT); setHintTextColor(DIM); textSize = 15f
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
@@ -228,9 +265,9 @@ class MainActivity : Activity() {
         list.addView(card().apply {
             addView(row(edit, button("Pair") {
                 val a = edit.text.toString().trim()
-                if (a.isNotEmpty()) pairDialog(if (isRemoteId(a)) "your Mac" else a, a)
+                if (a.isNotEmpty()) pairDialog(if (isRemoteId(a)) "your computer" else a, a)
             }))
-            addView(text("Use the IP address when the Mac is not found automatically. Away from home, use the Remote ID shown in Yansi Host under Remote access.", 12f, DIM).apply { setPadding(0, dp(8f), 0, 0) })
+            addView(text("Use the IP address when the computer is not found automatically. Away from home, use the Remote ID shown in Yansi Host under Remote access.", 12f, DIM).apply { setPadding(0, dp(8f), 0, 0) })
         })
 
         section("How to use", TextView(this).apply {
@@ -242,8 +279,8 @@ class MainActivity : Activity() {
                 "Touch mode" to "Tap = click. Double-tap = double-click. Touch, hold, then move = drag (long hold without moving = right click). Two fingers = scroll (flick to keep scrolling), two-finger tap = right click, pinch = zoom.",
                 "Trackpad mode" to "Slide to move the pointer like a laptop touchpad. Tap = click, tap then slide = drag.",
                 "Toolbar" to "Tap the handle at the top: keyboard, copy, paste, mode, fit, stats, disconnect.",
-                "Copy and paste" to "Copy on the Mac and paste on the phone, or the other way round. Paste in the toolbar sends the phone clipboard and presses Cmd+V.",
-                "Away from home" to "Paired Macs with the Anywhere label connect over the internet. Yansi tries a direct connection first; if that is not possible it uses a slower relay.",
+                "Copy and paste" to "Copy on the computer and paste on the phone, or the other way round. Paste in the toolbar sends the phone clipboard and presses Cmd+V (Ctrl+V on Windows).",
+                "Away from home" to "Paired computers with the Anywhere label connect over the internet. Yansi tries a direct connection first; if that is not possible it uses a slower relay.",
             )) {
                 addView(text(t, 14f, bold = true).apply { setPadding(0, dp(6f), 0, dp(2f)) })
                 addView(text(d, 13f, DIM))
@@ -251,7 +288,11 @@ class MainActivity : Activity() {
         })
     }
 
+    /** Debug builds only: `--ez demo true` shows made-up computers for store screenshots. */
+    private val demo get() = BuildConfig.DEBUG && intent?.getBooleanExtra("demo", false) == true
+
     private fun discover() {
+        if (demo) { discovered = listOf("192.168.1.20:9300" to "Studio MacBook Pro", "192.168.1.42:9300" to "Living Room iMac"); render(); return }
         if (discovering) return
         discovering = true
         render()
@@ -285,9 +326,9 @@ class MainActivity : Activity() {
     }
 
     private fun confirmForget(h: SavedHost) {
-        AlertDialog.Builder(this)
+        AlertDialog.Builder(this, dialogTheme)
             .setTitle("Forget ${h.name}?")
-            .setMessage("You will need to pair again to connect. You can also remove this phone in Yansi Host on the Mac.")
+            .setMessage("You will need to pair again to connect. You can also remove this phone in Yansi Host on the computer.")
             .setPositiveButton("Forget") { _, _ -> store.saveHosts(store.hosts().filter { it.name != h.name }); render() }
             .setNegativeButton("Keep", null)
             .show()
@@ -295,17 +336,17 @@ class MainActivity : Activity() {
 
     private fun pairDialog(name: String, addr: String) {
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(24f), dp(12f), dp(24f), 0) }
-        box.addView(text("On the Mac, click the Yansi icon in the menu bar and choose Pair New Device. Type the 6-digit code it shows.", 14f))
+        box.addView(text("On the computer, click the Yansi Host icon (menu bar on a Mac, tray on Windows) and choose Pair New Device. Type the 6-digit code it shows.", 14f))
         val code = EditText(this).apply {
             inputType = InputType.TYPE_CLASS_NUMBER
             filters = arrayOf(InputFilter.LengthFilter(6))
             textSize = 32f; gravity = Gravity.CENTER; typeface = Typeface.MONOSPACE; hint = "000000"; letterSpacing = 0.25f
-            setTextColor(TEXT); setHintTextColor(0xFF4A505C.toInt())
+            setTextColor(TEXT); setHintTextColor(tint(DIM, 0x80))
         }
         box.addView(code)
         val status = text("", 13f, BAD)
         box.addView(status)
-        val dlg = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+        val dlg = AlertDialog.Builder(this, dialogTheme)
             .setTitle("Pair with $name")
             .setView(box)
             .setPositiveButton("Pair", null)
@@ -325,8 +366,8 @@ class MainActivity : Activity() {
                             ok.isEnabled = true
                             status.setTextColor(BAD)
                             val e = r.getString("error")
-                            status.text = if (e.contains("wrong")) "Wrong code. Check the code on the Mac and try again."
-                                else "Pairing failed. Make sure the Mac shows a pairing code. ($e)"
+                            status.text = if (e.contains("wrong")) "Wrong code. Check the code on the computer and try again."
+                                else "Pairing failed. Make sure the computer shows a pairing code. ($e)"
                             code.setText("")
                         } else {
                             dlg.dismiss()
@@ -380,82 +421,71 @@ class MainActivity : Activity() {
         box.addView(relay)
         head("Control")
         toggle("Trackpad mode (instead of touchscreen)", store.trackpad) { store.trackpad = it }
-        toggle("Share copied text with the Mac", store.shareClipboard) { store.shareClipboard = it }
+        toggle("Share copied text with the computer", store.shareClipboard) { store.shareClipboard = it }
+        var dlg: AlertDialog? = null
+        fun close(after: () -> Unit) { store.relayUrl = relay.text.toString(); dlg?.dismiss(); after() }
+        fun chips(vararg items: Pair<String, Boolean>, onPick: (Int) -> Unit) = box.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(4f), 0, dp(4f))
+            items.forEachIndexed { i, (label, on) ->
+                addView(TextView(this@MainActivity).apply {
+                    text = label; textSize = 13f; gravity = Gravity.CENTER
+                    setTextColor(if (on) Color.WHITE else TEXT)
+                    background = rounded(if (on) ACCENT else CARD_HI, 10f)
+                    setPadding(dp(10f), 0, dp(10f), 0)
+                    setOnClickListener { onPick(i) }
+                }, LinearLayout.LayoutParams(0, dp(36f), 1f).apply { if (i > 0) marginStart = dp(6f) })
+            }
+        })
+        fun link(label: String, onClick: () -> Unit) = box.addView(text(label, 14f, ACCENT, bold = true).apply {
+            setPadding(0, dp(10f), 0, dp(10f)); setOnClickListener { onClick() }
+        })
+        head("Appearance")
+        val themes = listOf("system" to "System", "light" to "Light", "dark" to "Dark", "amoled" to "Black")
+        chips(*themes.map { it.second to (store.theme == it.first) }.toTypedArray()) { i ->
+            close { store.theme = themes[i].first; recreate() }
+        }
+        box.addView(text("Accent colour" + if (Supporter.SOLD && !supporter.owned) " (more with Yansi Supporter)" else "", 13f, DIM).apply { setPadding(0, dp(8f), 0, 0) })
+        box.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(6f), 0, dp(4f))
+            Palette.ACCENTS.forEachIndexed { i, c ->
+                val locked = Supporter.SOLD && i > 0 && !supporter.owned
+                addView(TextView(this@MainActivity).apply {
+                    text = if (locked) "\uD83D\uDD12" else if (ACCENT == c) "✓" else ""
+                    gravity = Gravity.CENTER; setTextColor(Color.WHITE); textSize = 13f
+                    background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(if (locked) tint(c, 0x80) else c) }
+                    contentDescription = Palette.ACCENT_NAMES[i]
+                    setOnClickListener { if (locked) close { paywall() } else close { store.accent = i; recreate() } }
+                }, LinearLayout.LayoutParams(dp(34f), dp(34f)).apply { marginEnd = dp(10f) })
+            }
+        })
+        if (Supporter.SOLD) {
+            head("Yansi Supporter")
+            box.addView(text(if (supporter.owned) "Thank you for supporting Yansi." else "Yansi is free. Supporters keep it going and get extra accent colours.", 13f, DIM))
+            if (!supporter.owned) link("Become a Supporter") { close { paywall() } }
+            link("Restore purchases") { close { supporter.restore(true) } }
+        }
         head("Updates")
         toggle("Check for updates when Yansi starts", store.autoUpdate) { store.autoUpdate = it }
+        link("Check for updates now") { close { updates.check(true) } }
         head("About")
+        link(Rating.LABEL) { close { Rating.open(this) } }
         box.addView(text("This phone: ${deviceName()}\nYansi ${packageManager.getPackageInfo(packageName, 0).versionName}", 13f, DIM))
-        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Settings").setView(ScrollView(this).apply { addView(box) })
+        dlg = AlertDialog.Builder(this, dialogTheme).setTitle("Settings").setView(ScrollView(this).apply { addView(box) })
             .setPositiveButton("Done") { _, _ -> store.relayUrl = relay.text.toString() }
-            .setNeutralButton("Check for updates") { _, _ -> store.relayUrl = relay.text.toString(); checkUpdate(manual = true) }
             .show()
     }
 
-    /** Asks GitHub for the latest release (no data about the user is sent). */
-    private fun checkUpdate(manual: Boolean = false) {
-        Thread {
-            try {
-                val r = Updater.latest()
-                val cur = packageManager.getPackageInfo(packageName, 0).versionName ?: "0"
-                ui.post {
-                    if (Updater.newer(r.version, cur)) { update = r; render() }
-                    else if (manual) { banner = Pair("Yansi is up to date ($cur).", false); render() }
-                }
-            } catch (_: Exception) {
-                if (manual) ui.post { banner = Pair("Could not check for updates.", true); render() }
-            }
-        }.start()
-    }
-
-    private fun startUpdate(r: Updater.Release) {
-        if (r.apkUrl == null) { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(r.page))); return }
-        if (updateStatus != null) return
-        updateStatus = "Downloading…"; render()
-        Thread {
-            try {
-                val apk = Updater.download(this, r) { p ->
-                    ui.post { updateStatus = if (p >= 0) "Downloading… $p %" else "Downloading…"; render() }
-                }
-                ui.post { updateStatus = "Installing…"; render(); installApk(apk) }
-            } catch (e: Exception) {
-                ui.post { updateStatus = null; banner = Pair("Update failed: ${e.message ?: "download error"}", true); render() }
-            }
-        }.start()
-    }
-
-    private fun installApk(apk: java.io.File) {
-        if (Build.VERSION.SDK_INT >= 26 && !packageManager.canRequestPackageInstalls()) {
-            // Android asks once per app: allow Yansi to install updates, then come back.
-            pendingApk = apk
-            updateStatus = null
-            banner = Pair("Allow \"Install unknown apps\" for Yansi, then go back to finish the update.", false)
-            render()
-            startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
-            return
-        }
-        try {
-            Updater.install(this, apk)
-        } catch (e: Exception) {
-            updateStatus = null; banner = Pair("Update failed: ${e.message}", true); render()
-        }
-    }
-
-    private fun handleInstallStatus(i: Intent?) {
-        if (i?.action != Updater.ACTION_STATUS) return
-        when (i.getIntExtra(PackageInstaller.EXTRA_STATUS, -999)) {
-            PackageInstaller.STATUS_PENDING_USER_ACTION -> {
-                @Suppress("DEPRECATION")
-                val confirm = if (Build.VERSION.SDK_INT >= 33) i.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)
-                    else i.getParcelableExtra(Intent.EXTRA_INTENT)
-                confirm?.let { startActivity(it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
-            }
-            PackageInstaller.STATUS_SUCCESS -> { updateStatus = null; render() }
-            else -> {
-                updateStatus = null
-                val msg = i.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE) ?: "cancelled"
-                banner = Pair("Update not installed: $msg", true); render()
-            }
-        }
-        setIntent(Intent(this, MainActivity::class.java))
+    /** Yansi Supporter paywall (Google Play build only). */
+    private fun paywall() {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(24f), dp(8f), dp(24f), dp(8f)) }
+        box.addView(text("Yansi is free and open source, with no ads and no account. A one-time Supporter purchase pays for its development.", 14f))
+        for (perk in listOf("4 extra accent colours: green, violet, orange and pink", "A Supporter badge on the start screen", "Every Yansi feature stays free for everyone"))
+            box.addView(text("•  $perk", 14f, TEXT).apply { setPadding(0, dp(8f), 0, 0) })
+        box.addView(text(supporter.price?.let { "One-time purchase: $it. No subscription." } ?: "Loading price from Google Play…", 13f, DIM).apply { setPadding(0, dp(14f), 0, 0) })
+        AlertDialog.Builder(this, dialogTheme).setTitle("Yansi Supporter").setView(ScrollView(this).apply { addView(box) })
+            .setPositiveButton(supporter.price?.let { "Support for $it" } ?: "Support") { _, _ -> supporter.buy() }
+            .setNeutralButton("Restore purchases") { _, _ -> supporter.restore(true) }
+            .setNegativeButton("Not now", null)
+            .show()
     }
 }

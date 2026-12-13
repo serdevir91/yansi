@@ -101,3 +101,15 @@ Personal/LAN tool, not a store app (no IAP/review/update baseline).
 Windows hardware decode (Media Foundation / D3D11) if openh264 is slow, audio (SCK audio + Opus),
 remote cursor shape, image/file clipboard. The Windows hook and NAT traversal between two
 real networks are untested; touch feel only checked on the emulator.
+
+## Android flavors and Google Play
+- `github` flavor (default for `release.sh`): self-update from GitHub Releases (`src/github`: Updater, AppUpdates,
+  REQUEST_INSTALL_PACKAGES). `play` flavor (`src/play`): Play In-App Updates, In-App Review, Billing
+  (`yansi_supporter` one-time: extra accents + badge, cached in prefs). Shared API in `Extras.kt`; both flavors
+  must keep the same class/member names (AppUpdates, Rating, Supporter).
+- Play AAB: `scripts/build_android.sh play` -> `dist/android/yansi-<v>-play.aab`; upload with
+  `~/Code/upload_to_playstore.py --app yansi`. Play App Signing uses a Google-generated key (differs from the GitHub APK key).
+- Store assets live in gitignored `store/` (listing, screenshots, content config). Screenshots: `playdebug` build,
+  launch with `--ez demo true` (debug-only made-up computers), then `store_tools/frame_screenshots.py --app yansi`.
+- Themes: system/light/dark/amoled via `Palette.apply` (MainActivity companion colours are vars).
+

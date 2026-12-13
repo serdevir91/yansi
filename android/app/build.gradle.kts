@@ -17,8 +17,8 @@ android {
         applicationId = "com.erdevirlabs.yansi"
         minSdk = 26
         targetSdk = 36
-        versionCode = 6
-        versionName = "1.0.2"
+        versionCode = 7
+        versionName = "1.0.3"
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64") }
     }
 
@@ -37,6 +37,16 @@ android {
         }
     }
 
+    // github: APK on GitHub Releases, updates itself from there.
+    // play: Google Play build (Play in-app updates + review + billing, no self-update code).
+    flavorDimensions += "dist"
+    productFlavors {
+        create("github") { dimension = "dist" }
+        create("play") { dimension = "dist" }
+    }
+
+    buildFeatures { buildConfig = true }
+
     buildTypes {
         release {
             isMinifyEnabled = false
@@ -48,4 +58,10 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
+}
+
+dependencies {
+    "playImplementation"("com.google.android.play:app-update:2.1.0")
+    "playImplementation"("com.google.android.play:review:2.0.2")
+    "playImplementation"("com.android.billingclient:billing:8.0.0")
 }
