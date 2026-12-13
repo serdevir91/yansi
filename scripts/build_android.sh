@@ -39,6 +39,7 @@ case $MODE in
   play)
     ./gradlew -q bundlePlayRelease
     cp app/build/outputs/bundle/playRelease/app-play-release.aab "$ROOT/dist/android/yansi-$V-play.aab"
+    cp app/build/outputs/bundle/playRelease/app-play-release.aab "$ROOT/dist/android/yansi-play.aab"  # stable name for upload_to_playstore.py
     echo "built dist/android/yansi-$V-play.aab"; exit 0 ;;
   playdebug)
     ./gradlew -q assemblePlayDebug
