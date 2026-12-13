@@ -210,9 +210,10 @@ fn install_mac(r: &Release) -> Result<()> {
         bail!("downloaded program reports '{}', expected {}", v.trim(), r.version);
     }
 
-    // Swap the binary and version, keeping backups to roll back to.
+    // Swap the binary and version. Backups stay outside the bundle (anything extra inside it
+    // breaks codesign); the staged copy sits next to the binary so the rename is atomic.
     let plist = app.join("Contents/Info.plist");
-    let (old_bin, old_plist) = (exe.with_extension("old"), app.join("Contents/Info.plist.old"));
+    let (old_bin, old_plist) = (tmp.join("yansi-host.old"), tmp.join("Info.plist.old"));
     std::fs::copy(&exe, &old_bin).context("cannot back up the current program")?;
     std::fs::copy(&plist, &old_plist)?;
     let staged = exe.with_extension("new");
@@ -229,13 +230,12 @@ fn install_mac(r: &Release) -> Result<()> {
         )
     })();
     if let Err(e) = result {
-        let _ = std::fs::rename(&old_bin, &exe);
-        let _ = std::fs::rename(&old_plist, &plist);
+        // Never write over the running binary in place: stage, then rename.
+        let _ = std::fs::copy(&old_bin, &staged).and_then(|_| std::fs::rename(&staged, &exe));
+        let _ = std::fs::copy(&old_plist, &plist);
         let _ = std::fs::remove_file(&staged);
         return Err(e.context("install failed, kept the current version"));
     }
-    let _ = std::fs::remove_file(&old_bin);
-    let _ = std::fs::remove_file(&old_plist);
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }
