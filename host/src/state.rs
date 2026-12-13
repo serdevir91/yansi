@@ -39,6 +39,8 @@ pub struct Settings {
     pub relay_url: String,
     /// Keep the Mac from sleeping while remote access is on (display may still sleep).
     pub keep_awake: bool,
+    /// Install host updates from GitHub by itself while no device is connected (macOS).
+    pub auto_update: bool,
 }
 
 impl Default for Settings {
@@ -55,6 +57,7 @@ impl Default for Settings {
             remote_access: true,
             relay_url: String::new(),
             keep_awake: true,
+            auto_update: true,
         }
     }
 }

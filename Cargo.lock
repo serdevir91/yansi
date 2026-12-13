@@ -2770,6 +2770,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tray-icon",
+ "ureq",
  "windows",
  "winit",
 ]

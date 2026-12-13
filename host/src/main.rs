@@ -9,6 +9,7 @@ mod remote;
 mod server;
 mod state;
 mod ui;
+mod update;
 
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
@@ -169,6 +170,7 @@ fn main() -> Result<()> {
         });
     }
     remote::start(state.clone());
+    update::start(state.clone());
 
     if args.headless {
         let (screen, ax) = sys::check_permissions(true);

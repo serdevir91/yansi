@@ -487,6 +487,7 @@ impl eframe::App for HostApp {
                     }
                     self.stream_card(ui);
                     self.network_card(ui);
+                    self.updates_card(ui);
                     self.general_card(ui, &ctx);
                     self.advanced_card(ui, &ctx);
                 });
@@ -877,6 +878,55 @@ impl HostApp {
         if self.needs_restart() {
             restart_bar(ui, "Port or address changed.");
         }
+    }
+
+    fn updates_card(&mut self, ui: &mut egui::Ui) {
+        use crate::update::{self, State};
+        let st = update::get();
+        let chip = matches!(st, State::Available(_)).then_some(("New version", ACCENT));
+        card(ui, "Updates", chip, |ui| {
+            let mut auto = self.state.settings.lock().unwrap().auto_update;
+            if update::SELF_INSTALL
+                && ui.checkbox(&mut auto, "Install updates automatically when no device is connected").changed()
+            {
+                self.save(|s| s.auto_update = auto);
+            }
+            match &st {
+                State::Idle => {}
+                State::Checking => {
+                    ui.label(note("Checking for updates…"));
+                }
+                State::UpToDate => {
+                    ui.label(note(format!("Version {} is the latest.", env!("CARGO_PKG_VERSION"))));
+                }
+                State::Available(r) => {
+                    ui.label(RichText::new(format!("Yansi Host {} is available.", r.version)).color(TEXT));
+                    if self.state.status.lock().unwrap().session.is_some() {
+                        ui.label(note("Updating restarts Yansi Host and ends the current session."));
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.add(primary(if update::SELF_INSTALL { "Update now" } else { "Download" })).clicked() {
+                            update::install(r.clone());
+                        }
+                        if ui.button("What's new").clicked() {
+                            update::open_url(&r.page);
+                        }
+                    });
+                }
+                State::Installing(step) => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new(step).color(TEXT));
+                    });
+                }
+                State::Failed(e) => {
+                    ui.label(RichText::new(format!("Update failed: {e}")).color(WARN));
+                }
+            }
+            if ui.add_enabled(!update::busy(), egui::Button::new("Check for updates")).clicked() {
+                update::check();
+            }
+        });
     }
 
     fn general_card(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context) {

@@ -40,6 +40,9 @@ struct Args {
     /// Debug: drop this percent of video packets.
     #[arg(long, default_value_t = 0, hide = true)]
     drop_pct: u8,
+    /// Install the latest release from GitHub (if newer) and exit.
+    #[arg(long)]
+    update: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -882,6 +885,9 @@ fn spawn_clipboard(conn: &mut Conn) {
 
 fn run() -> Result<()> {
     let args = Args::parse();
+    if args.update {
+        return update::Updater::new(|| {}).update_now();
+    }
     let mut cfg = Config::load();
     let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
     event_loop.set_control_flow(ControlFlow::Wait);

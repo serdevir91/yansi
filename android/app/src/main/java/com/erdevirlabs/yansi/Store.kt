@@ -38,6 +38,30 @@ class Store(ctx: Context) {
         get() = p.getBoolean("auto_update", true)
         set(v) = p.edit().putBoolean("auto_update", v).apply()
 
+    /** Action id for a touch gesture slot (see [Gestures.SLOTS]). */
+    fun gesture(key: String): String = p.getString("g_$key", Gestures.default(key)) ?: Gestures.default(key)
+    fun setGesture(key: String, action: String) = p.edit().putString("g_$key", action).apply()
+    /** Two-finger drag: "wheel", "smooth" or "off". */
+    var scrollMode: String
+        get() = p.getString("scroll_mode", "wheel") ?: "wheel"
+        set(v) = p.edit().putString("scroll_mode", v).apply()
+    /** Scroll speed in percent (25..300). */
+    var scrollSpeed: Int
+        get() = p.getInt("scroll_speed", 100)
+        set(v) = p.edit().putInt("scroll_speed", v).apply()
+    var scrollReverse: Boolean
+        get() = p.getBoolean("scroll_reverse", false)
+        set(v) = p.edit().putBoolean("scroll_reverse", v).apply()
+    /** Pinch: "view" (zoom the picture), "host" (⌘+/⌘− on the computer) or "off". */
+    var pinch: String
+        get() = p.getString("pinch", "view") ?: "view"
+        set(v) = p.edit().putString("pinch", v).apply()
+    fun resetGestures() {
+        val e = p.edit()
+        for (s in Gestures.SLOTS) e.remove("g_${s.key}")
+        e.remove("scroll_mode").remove("scroll_speed").remove("scroll_reverse").remove("pinch").apply()
+    }
+
     /** "system", "light", "dark" or "amoled". */
     var theme: String
         get() = p.getString("theme", "system") ?: "system"

@@ -550,6 +550,12 @@ class StreamActivity : Activity() {
         private var lastTapNx = 0f
         private var lastTapNy = 0f
         private var tapDragArmed = false
+        // Three-finger tap / swipe.
+        private var three = false
+        private var threeFired = false
+        private var threeX0 = 0f
+        private var threeY0 = 0f
+        private var threeStart = 0L
 
         init { isFocusable = true; isFocusableInTouchMode = true }
 
@@ -578,7 +584,7 @@ class StreamActivity : Activity() {
 
         // Hold still for a moment: haptic tick; lift now = right click, move now = drag.
         private val longPress = Runnable {
-            if (!dragging && !multi) {
+            if (!dragging && !multi && store.gesture("long_press") != "off") {
                 longArmed = true
                 performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                 if (!store.trackpad) cursor.ring(downX, downY, true)
@@ -592,8 +598,7 @@ class StreamActivity : Activity() {
                 if (h == 0L) return
                 val dt = ((now - flingLast) / 1e9f).coerceIn(0.001f, 0.05f)
                 flingLast = now
-                val k = Native.height(h) / video.rect.height().coerceAtLeast(1f)
-                Native.scroll(h, flingVx * dt * k, flingVy * dt * k, true)
+                scrollBy(flingVx * dt, flingVy * dt)
                 val decay = kotlin.math.exp(-dt * 3.2f)
                 flingVx *= decay; flingVy *= decay
                 if (hypot(flingVx, flingVy) > 60f) Choreographer.getInstance().postFrameCallback(this)
@@ -605,6 +610,56 @@ class StreamActivity : Activity() {
             flingVx = 0f; flingVy = 0f
         }
 
+        /** Two-finger scroll by a finger movement in screen pixels, per Settings > Touch gestures. */
+        private fun scrollBy(dxPx: Float, dyPx: Float) {
+            val h = handle
+            if (h == 0L) return
+            val mode = store.scrollMode
+            if (mode == "off") return
+            val f = store.scrollSpeed / 100f * (if (store.scrollReverse) -1f else 1f)
+            if (mode == "smooth") {
+                val k = Native.height(h) / video.rect.height().coerceAtLeast(1f)
+                Native.scroll(h, dxPx * f * k, dyPx * f * k, true)
+            } else {
+                // Mouse wheel: one notch per ~18 dp of finger travel (the host keeps the fractions).
+                val step = dp(18f)
+                Native.scroll(h, dxPx * f / step, dyPx * f / step, false)
+            }
+        }
+
+        private fun gesture(key: String, x: Float, y: Float) {
+            val h = handle
+            if (h == 0L) return
+            fun shortcut(mod: Int, code: Int) = combo(mod, code)
+            fun press(code: Int) { Native.key(h, code, true); Native.key(h, code, false) }
+            when (store.gesture(key)) {
+                "left_click" -> click(Native.BTN_LEFT)
+                "double_click" -> { click(Native.BTN_LEFT); click(Native.BTN_LEFT) }
+                "right_click" -> { click(Native.BTN_RIGHT); cursor.ring(x, y, true) }
+                "middle_click" -> click(Native.BTN_MIDDLE)
+                "host_kb" -> toggleHostKeyboard()
+                "phone_kb" -> toggleKeyboard()
+                "toolbar" -> showToolbar()
+                "mission" -> shortcut(Keys.CONTROL, Keys.UP)
+                "app_windows" -> shortcut(Keys.CONTROL, Keys.DOWN)
+                "desk_left" -> shortcut(Keys.CONTROL, Keys.LEFT)
+                "desk_right" -> shortcut(Keys.CONTROL, Keys.RIGHT)
+                "show_desktop" -> press(0x67)
+                "app_switch" -> shortcut(Keys.CMD, Keys.TAB)
+                "back" -> shortcut(Keys.CMD, 0x21)
+                "forward" -> shortcut(Keys.CMD, 0x1E)
+                "copy" -> shortcut(Keys.CMD, 0x08)
+                "paste" -> { pushPhoneClipboard(); ui.postDelayed({ combo(Keys.CMD, 0x09) }, 150) }
+                "undo" -> shortcut(Keys.CMD, 0x06)
+                "esc" -> press(Keys.ESCAPE)
+                "enter" -> press(Keys.RETURN)
+            }
+            if (store.gesture(key) != "off") performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+        }
+
+        private fun allX(e: MotionEvent) = (0 until e.pointerCount).sumOf { e.getX(it).toDouble() }.toFloat() / e.pointerCount
+        private fun allY(e: MotionEvent) = (0 until e.pointerCount).sumOf { e.getY(it).toDouble() }.toFloat() / e.pointerCount
+
         override fun onTouchEvent(e: MotionEvent): Boolean {
             val h = handle
             if (h == 0L) return true
@@ -614,7 +669,7 @@ class StreamActivity : Activity() {
                     stopFling()
                     downX = e.x; downY = e.y; lastX = e.x; lastY = e.y
                     downAt = System.currentTimeMillis()
-                    dragging = false; longArmed = false; multi = false; twoMode = 0
+                    dragging = false; longArmed = false; multi = false; twoMode = 0; three = false
                     tapDragArmed = store.trackpad && downAt - lastTapAt < 280
                     if (!store.trackpad) {
                         val (nx, ny) = norm(e.x, e.y)
@@ -632,25 +687,40 @@ class StreamActivity : Activity() {
                     spread0 = spread(e)
                     lastCx = centroidX(e); lastCy = centroidY(e)
                     vt?.recycle(); vt = VelocityTracker.obtain()
+                    if (e.pointerCount >= 3 && !three) {
+                        stopFling()
+                        three = true; threeFired = false; twoMode = -1
+                        threeX0 = allX(e); threeY0 = allY(e); threeStart = System.currentTimeMillis()
+                    }
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    if (multi && e.pointerCount >= 2) {
+                    if (three) {
+                        val dx = allX(e) - threeX0; val dy = allY(e) - threeY0
+                        if (!threeFired && hypot(dx, dy) > dp(70f)) {
+                            threeFired = true
+                            val key = if (abs(dx) > abs(dy)) (if (dx < 0) "three_left" else "three_right") else (if (dy < 0) "three_up" else "three_down")
+                            gesture(key, allX(e), allY(e))
+                        }
+                    } else if (multi && e.pointerCount >= 2) {
                         vt?.addMovement(e)
                         val cxp = centroidX(e); val cyp = centroidY(e)
                         val s = spread(e)
                         if (twoMode == 0) {
-                            if (abs(s / spread0 - 1f) > 0.12f) twoMode = 2
+                            if (store.pinch != "off" && abs(s / spread0 - 1f) > 0.12f) twoMode = 2
                             else if (hypot(cxp - lastCx, cyp - lastCy) > slop * 0.5f) twoMode = 1
                         }
                         if (twoMode == 2) {
-                            video.zoomBy(s / spread0, cxp, cyp); spread0 = s
+                            if (store.pinch == "host") {
+                                // One ⌘+ / ⌘− per clear step of the pinch.
+                                if (s / spread0 > 1.3f) { combo(Keys.CMD, 0x18); spread0 = s }
+                                else if (s / spread0 < 0.77f) { combo(Keys.CMD, 0x1B); spread0 = s }
+                            } else {
+                                video.zoomBy(s / spread0, cxp, cyp); spread0 = s
+                            }
                         } else if (twoMode == 1) {
                             val dx = cxp - lastCx; val dy = cyp - lastCy
                             if (video.zoom > 1f) video.panBy(dx, dy)
-                            else {
-                                val k = Native.height(h) / video.rect.height().coerceAtLeast(1f)
-                                Native.scroll(h, dx * k, dy * k, true)
-                            }
+                            else scrollBy(dx, dy)
                         }
                         lastCx = cxp; lastCy = cyp
                     } else if (!multi) {
@@ -684,11 +754,12 @@ class StreamActivity : Activity() {
                     }
                 }
                 MotionEvent.ACTION_POINTER_UP -> {
-                    if (twoMode == 0 && System.currentTimeMillis() - twoStart < 300 && e.pointerCount == 2) {
-                        click(Native.BTN_RIGHT)
-                        cursor.ring(centroidX(e), centroidY(e), true)
+                    if (three) {
+                        // Handled when the last finger lifts.
+                    } else if (twoMode == 0 && System.currentTimeMillis() - twoStart < 300 && e.pointerCount == 2) {
+                        gesture("two_tap", centroidX(e), centroidY(e))
                         twoMode = -1
-                    } else if (twoMode == 1 && video.zoom <= 1f) {
+                    } else if (twoMode == 1 && video.zoom <= 1f && store.scrollMode != "off") {
                         vt?.let { t ->
                             t.computeCurrentVelocity(1000)
                             val vx = (t.getXVelocity(0) + t.getXVelocity(1)) / 2f
@@ -704,11 +775,13 @@ class StreamActivity : Activity() {
                 MotionEvent.ACTION_UP -> {
                     removeCallbacks(longPress)
                     vt?.recycle(); vt = null
-                    if (dragging) {
+                    if (three) {
+                        if (!threeFired && System.currentTimeMillis() - threeStart < 450) gesture("three_tap", e.x, e.y)
+                    } else if (dragging) {
                         if (!store.trackpad) { val (nx, ny) = norm(e.x, e.y); moveTo(nx, ny) }
                         Native.mouseButton(h, Native.BTN_LEFT, false)
                     } else if (!multi && longArmed) {
-                        click(Native.BTN_RIGHT)
+                        gesture("long_press", e.x, e.y)
                     } else if (!multi && hypot(e.x - downX, e.y - downY) <= slop) {
                         val now = System.currentTimeMillis()
                         if (!store.trackpad) {
@@ -725,7 +798,7 @@ class StreamActivity : Activity() {
                         click(Native.BTN_LEFT)
                         lastTapAt = now
                     }
-                    dragging = false; multi = false; longArmed = false
+                    dragging = false; multi = false; longArmed = false; three = false
                 }
                 MotionEvent.ACTION_CANCEL -> {
                     removeCallbacks(longPress)

@@ -439,6 +439,29 @@ class MainActivity : Activity(), ExtrasHost {
         fun link(label: String, onClick: () -> Unit) = box.addView(text(label, 14f, ACCENT, bold = true).apply {
             setPadding(0, dp(10f), 0, dp(10f)); setOnClickListener { onClick() }
         })
+        head("Touch gestures")
+        fun choice(label: String, options: List<Pair<String, String>>, current: String, set: (String) -> Unit) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL; setPadding(0, dp(8f), 0, dp(8f))
+                addView(text(label, 14f))
+                addView(text(Gestures.label(options, current), 13f, ACCENT))
+            }
+            row.setOnClickListener {
+                val ids = options.map { it.first }
+                AlertDialog.Builder(this, dialogTheme).setTitle(label)
+                    .setSingleChoiceItems(options.map { it.second }.toTypedArray(), ids.indexOf(current).coerceAtLeast(0)) { d, i ->
+                        set(ids[i]); (row.getChildAt(1) as TextView).text = options[i].second; d.dismiss()
+                    }
+                    .setNegativeButton("Cancel", null).show()
+            }
+            box.addView(row)
+        }
+        choice("Two-finger drag", Gestures.SCROLL_MODES, store.scrollMode) { store.scrollMode = it }
+        slider("Scroll speed", 25, 300, store.scrollSpeed, " %") { store.scrollSpeed = it }
+        toggle("Reverse scroll direction", store.scrollReverse) { store.scrollReverse = it }
+        choice("Pinch", Gestures.PINCH_MODES, store.pinch) { store.pinch = it }
+        for (slot in Gestures.SLOTS) choice(slot.label, Gestures.ACTIONS, store.gesture(slot.key)) { store.setGesture(slot.key, it) }
+        link("Reset gestures") { close { store.resetGestures(); settingsDialog() } }
         head("Appearance")
         val themes = listOf("system" to "System", "light" to "Light", "dark" to "Dark", "amoled" to "Black")
         chips(*themes.map { it.second to (store.theme == it.first) }.toTypedArray()) { i ->

@@ -38,8 +38,11 @@ straight to your Mac, and over the internet it punches a direct peer-to-peer pat
 - **Shared clipboard.** Text you copy on one side can be pasted on the other (can be turned off
   on both sides).
 - **Android app.** The Mac acts like a touchscreen: tap to click, double-tap, press and hold
-  then lift for right click, press and hold then move to drag, two fingers to scroll (with
-  fling), pinch to zoom. A trackpad mode moves a cursor like a laptop
+  then lift for right click, press and hold then move to drag, two fingers to scroll like a
+  mouse wheel (with fling), pinch to zoom, three-finger tap and swipes for the keyboard,
+  Mission Control and desktops. Every gesture can be changed in Settings > Touch gestures
+  (scroll style, speed and direction, pinch, two/three-finger taps, three-finger swipes,
+  touch and hold). A trackpad mode moves a cursor like a laptop
   touchpad. **Keyboard** shows the computer's own on-screen keyboard (the Mac Accessibility
   Keyboard, or the Windows On-Screen Keyboard) on the stream; **Type** opens the phone keyboard
   with a row of Esc, Tab, Ctrl, ⌥, ⌘, ⇧, arrows and F1 to F12. Copy and Paste buttons move text between the phone and the Mac. Video uses
@@ -218,16 +221,22 @@ the Mac and on every client. Leave the field empty to use the public relays.
 
 ## Updates
 
-The Windows and Android apps look for a new release on GitHub when they start (switch this
-off in Settings > Updates; *Check for updates* is there too). Nothing about you is sent; it is a
-plain request to the GitHub API.
+The Windows, Mac and Android apps look for a new release on GitHub when they start (switch this
+off in Settings > Updates; *Check for updates* is there too). Yansi Host checks a minute after it
+starts and then every 6 hours. Nothing about you is sent; it is a plain request to the GitHub API.
+Mac downloads are checked against the release's `SHA256SUMS.txt` before they are installed.
 
 - **Windows:** click *Update now*. Yansi downloads the new setup, closes, installs it and starts
   again.
 - **Android:** tap *Update*. The first time, Android asks you to allow *Install unknown apps*
   for Yansi; then it shows its own "update this app" confirmation.
-- **Mac:** the client shows the release page; update the host with the new tarball and
-  `install_host.sh`.
+- **Mac client:** click *Update now* (or run `yansi --update`). Yansi replaces its program file
+  and starts the new version.
+- **Mac host:** the *Updates* card in the Yansi Host window has *Update now*. With *Install
+  updates automatically* on (default), the host installs a new version by itself while no device
+  is connected. It signs the new version with the same local identity as `install_host.sh`, so
+  Screen Recording and Accessibility stay granted, and restarts. Hosts before 1.0.5 still need
+  the tarball and `install_host.sh` once.
 
 ## Usage
 

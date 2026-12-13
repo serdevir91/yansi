@@ -505,7 +505,7 @@ fn settings(app: &mut App, ui: &mut egui::Ui) {
                 crate::update::State::Available(r) => Some(r),
                 _ => None,
             } {
-                let label = if cfg!(windows) { "Install" } else { "Download" };
+                let label = if crate::update::SELF_INSTALL { "Install" } else { "Download" };
                 if ui.add(primary(label)).clicked() {
                     app.updater.install(r);
                 }
@@ -569,7 +569,7 @@ fn update_banner(app: &mut App, ui: &mut egui::Ui) {
                         if ui.small_button("×").on_hover_text("Later").clicked() {
                             *app.updater.dismissed.lock().unwrap() = true;
                         }
-                        let label = if cfg!(windows) { "Update now" } else { "Download" };
+                        let label = if crate::update::SELF_INSTALL { "Update now" } else { "Download" };
                         if ui.add(primary(label)).clicked() {
                             app.updater.install(r);
                         }
