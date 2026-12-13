@@ -10,6 +10,7 @@
 //! - `clipboard`: `change_count`, `get_text`, `set_text` (plain text).
 //! - `login`: start at login (`enabled`, `enable`, `disable`).
 //! - `sys`: data dir, private files, computer name, permissions, keep-awake, restart.
+//! - `osk`: `toggle_async()` shows/hides the OS on-screen keyboard.
 //! - `ipc`: single instance + `show`/`pair`/`rstr` commands from a second process.
 //! - `ui`: window/tray glue (bring to front, reopen, permission settings).
 

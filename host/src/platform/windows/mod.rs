@@ -6,6 +6,7 @@ pub mod clipboard;
 pub mod input;
 pub mod ipc;
 pub mod login;
+pub mod osk;
 pub mod sys;
 pub mod ui;
 pub use super::soft::h264 as encoder;

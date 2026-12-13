@@ -40,8 +40,9 @@ straight to your Mac, and over the internet it punches a direct peer-to-peer pat
 - **Android app.** The Mac acts like a touchscreen: tap to click, double-tap, press and hold
   then lift for right click, press and hold then move to drag, two fingers to scroll (with
   fling), pinch to zoom. A trackpad mode moves a cursor like a laptop
-  touchpad. One button opens the phone keyboard with a row of Esc, Tab, Ctrl, ⌥, ⌘, ⇧, arrows
-  and F1 to F12. Copy and Paste buttons move text between the phone and the Mac. Video uses
+  touchpad. **Keyboard** shows the computer's own on-screen keyboard (the Mac Accessibility
+  Keyboard, or the Windows On-Screen Keyboard) on the stream; **Type** opens the phone keyboard
+  with a row of Esc, Tab, Ctrl, ⌥, ⌘, ⇧, arrows and F1 to F12. Copy and Paste buttons move text between the phone and the Mac. Video uses
   the phone's hardware decoder.
 - **Light on the Mac.** It uses the hardware encoder, keeps the display awake only while a
   client is connected, and sends a sharper refinement frame when the screen stops changing.
@@ -184,8 +185,11 @@ signed with different keys, so uninstall one before installing the other.
    ARM phones and on x86_64 (emulators, some tablets), Android 8.0 or newer.
 2. Open Yansi. Your Mac appears under **On this network**. Tap **Pair**, then type the code
    from **Pair New Device** on the Mac.
-3. In the stream, tap the **• • •** handle at the top for the toolbar: Keyboard, Copy, Paste,
-   Touch/Trackpad mode, Fit, Stats and disconnect. A Bluetooth or USB keyboard and mouse work too.
+3. In the stream, tap the **• • •** handle at the top for the toolbar: Keyboard (the
+   computer's on-screen keyboard), Type (the phone keyboard), Copy, Paste, Touch/Trackpad mode,
+   Fit, Stats and disconnect. The Mac's keyboard is switched on in System Settings > Accessibility
+   > Keyboard through the Accessibility permission Yansi Host already has; a host older than
+   1.0.4 ignores the button. A Bluetooth or USB keyboard and mouse work too.
 
 ## Remote access
 

@@ -294,7 +294,10 @@ class StreamActivity : Activity() {
             background = GradientDrawable().apply { cornerRadius = dp(28f); setColor(0xEE16181E.toInt()); setStroke(dp(1f).toInt(), 0x22FFFFFF) }
             elevation = dp(6f)
         }
-        toolbar.addView(pill("Keyboard", 0xFF4C8DFF.toInt()) { toggleKeyboard() })
+        // Keyboard = the computer's own on-screen keyboard (Mac Accessibility Keyboard,
+        // Windows osk.exe); Type = the phone keyboard.
+        toolbar.addView(pill("Keyboard", 0xFF4C8DFF.toInt()) { toggleHostKeyboard() })
+        toolbar.addView(pill("Type") { toggleKeyboard() })
         toolbar.addView(pill("Copy") { combo(Keys.CMD, 0x08); toast("Copied on the computer") })
         toolbar.addView(pill("Paste") { pushPhoneClipboard(); ui.postDelayed({ combo(Keys.CMD, 0x09) }, 150) })
         modeButton = pill(if (store.trackpad) "Trackpad" else "Touch") {
@@ -399,6 +402,14 @@ class StreamActivity : Activity() {
         }
         if (t == "\n") { tapKey(Keys.RETURN); return }
         Native.text(h, t)
+    }
+
+    private fun toggleHostKeyboard() {
+        val h = handle
+        if (h == 0L) return
+        Native.key(h, Keys.TOGGLE_OSK, true)
+        Native.key(h, Keys.TOGGLE_OSK, false)
+        toast("On-screen keyboard on the computer")
     }
 
     private fun toggleKeyboard() = if (keyboardShown) hideKeyboard() else showKeyboard()

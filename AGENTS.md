@@ -113,3 +113,15 @@ real networks are untested; touch feel only checked on the emulator.
   launch with `--ez demo true` (debug-only made-up computers), then `store_tools/frame_screenshots.py --app yansi`.
 - Themes: system/light/dark/amoled via `Palette.apply` (MainActivity companion colours are vars).
 
+## Host on-screen keyboard (1.0.4)
+- Client "Keyboard" button sends `Msg::Key { keycode: KEY_TOGGLE_OSK (0xF001) }` (key down only);
+  no new message tag, so older hosts ignore it instead of dropping the session. "Type" = phone keyboard.
+- macOS (`platform/macos/osk.rs`): no public API (private `UAVirtualKeyboardSetEnabled` flips the pref
+  but shows nothing; launching Assistive Control.app fails). Opens the System Settings pane link
+  with `open -g`, presses AX id `AX_VIRTUAL_KEYBOARD` (falls back to row `AX_FEATURE_KEYBOARD` when the
+  link stops on the Accessibility overview), confirms turn-off with sheet button `action-button-1`,
+  then quits System Settings (or hides it if it was open). Test: `yansi-host osk` (needs a signed,
+  Accessibility-trusted bundle; run with `open -W -n <app> --args osk`, not `launchctl submit`,
+  which relaunches the job).
+- Windows (`platform/windows/osk.rs`): `cmd /C start "" osk.exe` / `taskkill /IM osk.exe` (untested on a PC).
+

@@ -17,6 +17,8 @@ object Keys {
     const val RIGHT = 0x7C
     const val DOWN = 0x7D
     const val UP = 0x7E
+    /** Pseudo key (proto `KEY_TOGGLE_OSK`): shows/hides the computer's on-screen keyboard. */
+    const val TOGGLE_OSK = 0xF001
 
     private val map = mapOf(
         KeyEvent.KEYCODE_A to 0x00, KeyEvent.KEYCODE_S to 0x01, KeyEvent.KEYCODE_D to 0x02, KeyEvent.KEYCODE_F to 0x03,

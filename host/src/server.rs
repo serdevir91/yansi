@@ -1,7 +1,7 @@
 //! Network side of the host: TCP control/pairing, UDP video, capture -> encode -> send.
 
 use crate::state::{log, HostState, SessionInfo};
-use crate::platform::{capture, clipboard, encoder, input, sys};
+use crate::platform::{capture, clipboard, encoder, input, osk, sys};
 use anyhow::{bail, Result};
 use chacha20poly1305::ChaCha20Poly1305;
 use proto::crypto::{self, SealedReader, SealedWriter, SessionKeys, CH_UDP, MODE_PAIR};
@@ -448,6 +448,11 @@ fn stream_session(
             Msg::MouseMove { x, y } => inj.mouse_move(x, y),
             Msg::MouseButton { button, down } => inj.mouse_button(button, down),
             Msg::Scroll { dx, dy, pixels } => inj.scroll(dx, dy, pixels),
+            Msg::Key { keycode: proto::msg::KEY_TOGGLE_OSK, down } => {
+                if down {
+                    osk::toggle_async();
+                }
+            }
             Msg::Key { keycode, down } => inj.key(keycode, down),
             Msg::ReleaseAll => inj.release_all(),
             Msg::Text { text } => inj.type_text(&text),

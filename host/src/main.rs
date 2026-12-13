@@ -47,6 +47,8 @@ enum Cmd {
     Show,
     /// Restart the running host (applies port/address changes made in settings.json).
     Restart,
+    /// Show or hide this computer's on-screen keyboard (what a client's Keyboard button does).
+    Osk,
     /// Debug: capture + encode to an .h264 file without networking.
     Dump {
         path: PathBuf,
@@ -126,6 +128,10 @@ fn main() -> Result<()> {
         Some(Cmd::Pair) => {
             let code = ipc::request(b"pair", true).map_err(|_| anyhow::anyhow!("Yansi Host is not running"))?;
             println!("Pairing code: {} {} (valid for 2 minutes)", &code[..3.min(code.len())], &code[3.min(code.len())..]);
+            return Ok(());
+        }
+        Some(Cmd::Osk) => {
+            platform::osk::toggle_now();
             return Ok(());
         }
         Some(Cmd::Restart) => {

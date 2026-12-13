@@ -35,6 +35,10 @@ pub const BTN_BACK: u8 = 3;
 pub const BTN_FORWARD: u8 = 4;
 /// Longest clipboard text sent (sealed frames are capped at 1 MB).
 pub const MAX_CLIPBOARD: usize = 512 * 1024;
+/// Pseudo key code (sent as `Msg::Key`, key down only): show or hide the host's own on-screen
+/// keyboard (macOS Accessibility Keyboard, Windows osk.exe). Outside the kVK range, so a host
+/// that predates it ignores it instead of dropping the session on an unknown message tag.
+pub const KEY_TOGGLE_OSK: u16 = 0xF001;
 
 struct W(Vec<u8>);
 impl W {
