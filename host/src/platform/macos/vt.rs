@@ -231,6 +231,12 @@ impl Encoder {
             }
             set_prop(session, "PrioritizeEncodingSpeedOverQuality",
                 kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, &t);
+            // Low-latency rate control otherwise chains every P-frame through long-term
+            // references (MMCO 4/6 + list reordering). openh264 (Windows/Mac clients) decodes
+            // that wrongly without reporting an error: drifting, smearing picture.
+            // Key by name: kVTCompressionPropertyKey_EnableLTR is missing before macOS 14.
+            let ltr = CFString::from_static_string("EnableLTR");
+            set_prop(session, "EnableLTR", ltr.as_concrete_TypeRef() as _, &f);
             VTCompressionSessionPrepareToEncodeFrames(session);
         }
         let force_kf = CFDictionary::from_CFType_pairs(&[(
