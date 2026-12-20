@@ -26,9 +26,10 @@ def draw(size: int) -> Image.Image:
     return img.resize((size, size), Image.LANCZOS)
 
 
-OUT.mkdir(exist_ok=True)
-big = draw(256)
-big.save(OUT / "icon-256.png")
-big.save(OUT / "yansi.ico", sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
-(OUT / "icon-64.rgba").write_bytes(draw(64).tobytes())
-print("icons written to", OUT)
+if __name__ == "__main__":
+    OUT.mkdir(exist_ok=True)
+    big = draw(256)
+    big.save(OUT / "icon-256.png")
+    big.save(OUT / "yansi.ico", sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
+    (OUT / "icon-64.rgba").write_bytes(draw(64).tobytes())
+    print("icons written to", OUT)

@@ -4,6 +4,8 @@
 //! the installer closes Yansi, replaces it and starts it again.
 //! macOS: downloads `yansi-<v>-macos-arm64.tar.gz`, checks it against `SHA256SUMS.txt`,
 //! replaces this program file and starts the new version.
+//! Microsoft Store copy (MSIX package): never downloads anything; the Store updates it, so the
+//! buttons open the Store page (Store policy).
 
 use anyhow::{Context, Result, anyhow};
 use std::io::{Read, Write};
@@ -25,6 +27,33 @@ pub struct Release {
 /// Whether this build installs updates itself (else the button opens the release page).
 pub const SELF_INSTALL: bool = cfg!(any(windows, target_os = "macos"));
 
+/// Microsoft Store product page (Yansi Remote Desktop, product 9NHR51QSFFB8).
+pub const STORE_PAGE: &str = "ms-windows-store://pdp/?ProductId=9NHR51QSFFB8";
+
+/// `yansi --update` exit code of the Store copy: nothing downloaded (the Store updates it).
+pub const EXIT_STORE: i32 = 5;
+
+/// True when Yansi runs from an MSIX package (Microsoft Store install).
+#[cfg(windows)]
+pub fn store_package() -> bool {
+    static PACKAGED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PACKAGED.get_or_init(|| {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentPackageFullName(len: *mut u32, name: *mut u16) -> u32;
+        }
+        const APPMODEL_ERROR_NO_PACKAGE: u32 = 15700;
+        let mut len = 0u32;
+        // Packaged: ERROR_INSUFFICIENT_BUFFER for the length query; unpackaged: APPMODEL_ERROR_NO_PACKAGE.
+        unsafe { GetCurrentPackageFullName(&mut len, std::ptr::null_mut()) != APPMODEL_ERROR_NO_PACKAGE }
+    })
+}
+
+#[cfg(not(windows))]
+pub fn store_package() -> bool {
+    false
+}
+
 #[derive(Clone, Debug, Default)]
 pub enum State {
     #[default]
@@ -37,6 +66,8 @@ pub enum State {
     /// Installer started; the app is about to quit.
     Installing,
     Failed(String),
+    /// Store copy: the Store page was opened.
+    Store,
 }
 
 #[derive(Clone)]
@@ -67,6 +98,14 @@ impl Updater {
 
     /// Check in the background. `quiet` keeps errors out of the UI (startup check).
     pub fn check(&self, quiet: bool) {
+        if store_package() {
+            // The Store updates this copy; a manual check opens the Store page.
+            if !quiet {
+                open_url(STORE_PAGE);
+                self.set(State::Store);
+            }
+            return;
+        }
         if self.busy() {
             return;
         }
@@ -84,6 +123,10 @@ impl Updater {
 
     /// Command line: install the latest release now if it is newer.
     pub fn update_now(&self) -> Result<()> {
+        if store_package() {
+            println!("This copy of Yansi is updated by the Microsoft Store.");
+            std::process::exit(EXIT_STORE);
+        }
         let r = latest()?;
         if !newer(&r.version, env!("CARGO_PKG_VERSION")) {
             println!("Yansi {} is the latest version.", env!("CARGO_PKG_VERSION"));
@@ -95,6 +138,11 @@ impl Updater {
 
     /// Install the given release (Windows), or open its page (other systems).
     pub fn install(&self, r: Release) {
+        if store_package() {
+            open_url(STORE_PAGE);
+            self.set(State::Store);
+            return;
+        }
         if self.busy() {
             return;
         }

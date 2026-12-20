@@ -1,0 +1,161 @@
+name: msix
+# Builds the Microsoft Store package (MSIX) of the Windows client from a release's portable zip
+# (drafts work, so a Store build never becomes the "latest" release the updaters follow), then
+# tests it on a clean Windows runner: signs a copy with a throwaway certificate, installs it,
+# checks that the self-updater is off, starts it from the Start menu and takes Store screenshots.
+# The artifact is the UNSIGNED package; the Store signs it on upload (store/msstore.md).
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag holding yansi-<v>-windows-x64.zip (drafts work too)
+        required: true
+      version:
+        description: Package version x.y.z.0, higher than the last Store version
+        required: true
+      name:
+        description: Package/Identity/Name from Partner Center (Product identity)
+        required: true
+        default: ErdevirLabs.YansiRemoteDesktop
+      publisher:
+        description: Package/Identity/Publisher from Partner Center
+        required: true
+        default: CN=16B64AA2-AD0A-42FD-BEE3-2DBE64B34A35
+      display:
+        description: Package display name (the reserved Store name)
+        required: true
+        default: Yansi Remote Desktop
+permissions:
+  contents: write  # needed to see draft releases
+jobs:
+  msix:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download portable zip
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $rels = gh api "repos/${{ github.repository }}/releases?per_page=30" | ConvertFrom-Json
+          $rel = $rels | Where-Object { $_.tag_name -eq '${{ inputs.tag }}' } | Select-Object -First 1
+          if (-not $rel) { throw "release ${{ inputs.tag }} not found" }
+          $asset = $rel.assets | Where-Object { $_.name -like 'yansi-*-windows-x64.zip' -and $_.name -notlike 'yansi-host-*' } | Select-Object -First 1
+          if (-not $asset) { throw "no client zip in release" }
+          New-Item -ItemType Directory dl | Out-Null
+          Invoke-WebRequest -Uri $asset.url -OutFile dl\portable.zip -Headers @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/octet-stream' }
+          Expand-Archive dl\portable.zip dl\x
+      - name: Pack MSIX
+        shell: pwsh
+        run: |
+          $v = '${{ inputs.version }}'
+          if ($v -notmatch '^\d+\.\d+\.\d+\.0$') { throw "version must be x.y.z.0" }
+          $sdk = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\10.*\x64' |
+            Where-Object { (Test-Path "$($_.FullName)\makepri.exe") -and (Test-Path "$($_.FullName)\makeappx.exe") -and (Test-Path "$($_.FullName)\signtool.exe") } |
+            Sort-Object { [version]$_.Parent.Name } -Descending | Select-Object -First 1
+          if (-not $sdk) { throw "no Windows SDK with makepri, makeappx and signtool" }
+          Write-Host "SDK: $($sdk.FullName), package version $v"
+          $stage = 'stage'
+          $exe = Get-ChildItem -Recurse dl\x -Filter yansi.exe | Select-Object -First 1
+          if (-not $exe) { throw "no yansi.exe in the zip" }
+          New-Item -ItemType Directory $stage | Out-Null
+          Copy-Item $exe.FullName "$stage\yansi.exe"
+          Copy-Item -Recurse packaging\msix\Assets "$stage\Assets"
+          $m = Get-Content packaging\msix\AppxManifest.xml -Raw
+          $m = $m.Replace('@NAME@', '${{ inputs.name }}').Replace('@PUBLISHER@', '${{ inputs.publisher }}').Replace('@VERSION@', $v).Replace('@DISPLAY@', '${{ inputs.display }}')
+          Set-Content "$stage\AppxManifest.xml" $m -Encoding utf8
+          & "$($sdk.FullName)\makepri.exe" createconfig /cf priconfig.xml /dq en-US /pv 10.0.0 /o
+          if ($LASTEXITCODE) { throw "makepri createconfig $LASTEXITCODE" }
+          & "$($sdk.FullName)\makepri.exe" new /pr $stage /cf priconfig.xml /mn "$stage\AppxManifest.xml" /of "$stage\resources.pri" /o
+          if ($LASTEXITCODE) { throw "makepri new $LASTEXITCODE" }
+          New-Item -ItemType Directory out | Out-Null
+          $out = "out\Yansi-$($v.Substring(0, $v.Length - 2))-store.msix"
+          & "$($sdk.FullName)\makeappx.exe" pack /d $stage /p $out /o
+          if ($LASTEXITCODE) { throw "makeappx $LASTEXITCODE" }
+          "SDK=$($sdk.FullName)" >> $env:GITHUB_ENV
+          "MSIX=$out" >> $env:GITHUB_ENV
+      - name: Upload MSIX
+        uses: actions/upload-artifact@v4
+        with:
+          name: msix
+          path: out
+      - name: Install a test-signed copy
+        shell: pwsh
+        run: |
+          $cert = New-SelfSignedCertificate -Type Custom -Subject '${{ inputs.publisher }}' -KeyUsage DigitalSignature -FriendlyName 'yansi msix test' -CertStoreLocation Cert:\CurrentUser\My -TextExtension @('2.5.29.37={text}1.3.6.1.5.5.7.3.3', '2.5.29.19={text}')
+          $pw = ConvertTo-SecureString -String 'test' -Force -AsPlainText
+          Export-PfxCertificate -Cert $cert -FilePath test.pfx -Password $pw | Out-Null
+          Export-Certificate -Cert $cert -FilePath test.cer | Out-Null
+          Import-Certificate -FilePath test.cer -CertStoreLocation Cert:\LocalMachine\TrustedPeople | Out-Null
+          Copy-Item $env:MSIX test.msix
+          & "$env:SDK\signtool.exe" sign /fd SHA256 /f test.pfx /p test test.msix
+          if ($LASTEXITCODE) { throw "signtool $LASTEXITCODE" }
+          Add-AppxPackage test.msix
+          $pkg = Get-AppxPackage '${{ inputs.name }}'
+          if (-not $pkg) { throw "package not installed" }
+          $pkg | Format-List Name, Version, PackageFamilyName, InstallLocation | Out-String | Write-Host
+          "PFN=$($pkg.PackageFamilyName)" >> $env:GITHUB_ENV
+      - name: Self-updater is off in the package
+        shell: pwsh
+        run: |
+          $alias = "$env:LOCALAPPDATA\Microsoft\WindowsApps\yansi.exe"
+          if (-not (Test-Path $alias)) { throw "app execution alias missing" }
+          $p = Start-Process $alias -ArgumentList '--update' -Wait -PassThru
+          Write-Host "update exit: $($p.ExitCode)"
+          if ($p.ExitCode -ne 5) { throw "packaged Yansi must not self-update (want exit 5 = Store copy, got $($p.ExitCode))" }
+      - name: Start from the Start menu, check it stays up, screenshots
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Drawing, System.Windows.Forms
+          Add-Type @'
+          using System; using System.Runtime.InteropServices;
+          public static class P {
+            [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+            [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr a, int x, int y, int cx, int cy, uint f);
+            [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr dc, uint f);
+            [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+            [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+            [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
+          }
+          '@
+          [P]::SetProcessDPIAware() | Out-Null
+          New-Item -ItemType Directory shots, store-shots -Force | Out-Null
+          Start-Process "shell:AppsFolder\$env:PFN!Yansi"
+          $h = [IntPtr]::Zero
+          for ($i = 0; $i -lt 30 -and $h -eq [IntPtr]::Zero; $i++) {
+            Start-Sleep 1
+            $p = Get-Process yansi -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+            if ($p) { $h = $p.MainWindowHandle }
+          }
+          $b = [System.Windows.Forms.SystemInformation]::VirtualScreen
+          $full = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+          [System.Drawing.Graphics]::FromImage($full).CopyFromScreen($b.Left, $b.Top, 0, 0, $full.Size)
+          $full.Save('shots\desktop.png')
+          if ($h -eq [IntPtr]::Zero) {
+            Get-Process yansi -ErrorAction SilentlyContinue | Format-List Id, MainWindowTitle, HasExited | Out-String | Write-Host
+            throw "Yansi did not open a window from its Start menu entry"
+          }
+          Start-Sleep 10
+          if (-not (Get-Process yansi -ErrorAction SilentlyContinue)) { throw "Yansi quit within 10 s" }
+          foreach ($sz in @(@(1920, 1080, 'store-shots\1-launcher-1920.png'), @(1366, 768, 'store-shots\2-launcher-1366.png'))) {
+            [P]::SetWindowPos($h, [IntPtr]::Zero, 0, 0, $sz[0], $sz[1], 0x0044) | Out-Null
+            [P]::SetForegroundWindow($h) | Out-Null
+            Start-Sleep 3
+            $r = New-Object P+RECT; [P]::GetWindowRect($h, [ref]$r) | Out-Null
+            $bmp = New-Object System.Drawing.Bitmap ($r.R - $r.L), ($r.B - $r.T)
+            [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($r.L, $r.T, 0, 0, $bmp.Size)
+            $bmp.Save($sz[2])
+            Write-Host "$($sz[2]): $($bmp.Width)x$($bmp.Height)"
+          }
+          Stop-Process -Name yansi -Force
+          Remove-AppxPackage (Get-AppxPackage '${{ inputs.name }}').PackageFullName
+      - name: Upload screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: store-shots
+          path: |
+            store-shots
+            shots
+          if-no-files-found: ignore

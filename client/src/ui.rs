@@ -495,10 +495,14 @@ fn settings(app: &mut App, ui: &mut egui::Ui) {
         }
 
         section(ui, "Updates");
-        ui.checkbox(&mut s.auto_update, "Check for updates when Yansi starts");
+        let store = crate::update::store_package();
+        if !store {
+            ui.checkbox(&mut s.auto_update, "Check for updates when Yansi starts");
+        }
         ui.horizontal(|ui| {
             let busy = app.updater.busy();
-            if ui.add_enabled(!busy, egui::Button::new("Check for updates")).clicked() {
+            let check = if store { "Check in Microsoft Store" } else { "Check for updates" };
+            if ui.add_enabled(!busy, egui::Button::new(check)).clicked() {
                 app.updater.check(false);
             }
             if let Some(r) = match app.updater.get() {
@@ -536,6 +540,7 @@ fn update_status(st: &crate::update::State) -> (String, Color32) {
         State::Downloading(p) => (format!("Downloading the update… {p} %"), DIM),
         State::Installing => ("Installing. Yansi restarts by itself.".into(), DIM),
         State::Failed(e) => (format!("Update failed: {e}"), BAD),
+        State::Store => ("Microsoft Store keeps Yansi up to date.".into(), DIM),
     }
 }
 

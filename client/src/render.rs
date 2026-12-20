@@ -79,13 +79,16 @@ impl Renderer {
     pub fn new(window: Arc<Window>, vsync: bool) -> Result<Self> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let surface = instance.create_surface(window.clone())?;
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: Some(&surface),
-            force_fallback_adapter: false,
-            ..Default::default()
-        }))
-        .context("no GPU adapter")?;
+        let pick = |fallback: bool| {
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: Some(&surface),
+                force_fallback_adapter: fallback,
+                ..Default::default()
+            }))
+        };
+        // No usable GPU (VMs, Remote Desktop, broken drivers): use the software adapter (WARP).
+        let adapter = pick(false).or_else(|_| pick(true)).context("no GPU adapter")?;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))?;
         let size = window.inner_size();
         let caps = surface.get_capabilities(&adapter);
