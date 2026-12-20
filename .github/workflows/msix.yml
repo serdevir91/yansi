@@ -113,7 +113,8 @@ jobs:
           public static class P {
             [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
             [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr a, int x, int y, int cx, int cy, uint f);
-            [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr dc, uint f);
+            [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+            [DllImport("user32.dll")] public static extern void mouse_event(uint f, int x, int y, uint d, IntPtr e);
             [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
             [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
             [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
@@ -138,16 +139,44 @@ jobs:
           }
           Start-Sleep 10
           if (-not (Get-Process yansi -ErrorAction SilentlyContinue)) { throw "Yansi quit within 10 s" }
-          foreach ($sz in @(@(1920, 1080, 'store-shots\1-launcher-1920.png'), @(1366, 768, 'store-shots\2-launcher-1366.png'))) {
-            [P]::SetWindowPos($h, [IntPtr]::Zero, 0, 0, $sz[0], $sz[1], 0x0044) | Out-Null
-            [P]::SetForegroundWindow($h) | Out-Null
-            Start-Sleep 3
+          Stop-Process -Name yansi -Force
+          Start-Sleep 2
+          # Store screenshots: sample computers (documentation addresses, zero keys), 1600x900 window.
+          Set-DisplayResolution -Width 1920 -Height 1080 -Force -ErrorAction Continue
+          Start-Sleep 3
+          $seed = @{ legacy_imported = $true; settings = @{ auto_update = $false }; hosts = @(
+            @{ name = 'Living Room iMac'; addr = '192.0.2.10:9300'; device_id = '00' * 16; key = '00' * 32; last_used = 2; remote_id = '' },
+            @{ name = 'Office Mac mini'; addr = '192.0.2.20:9300'; device_id = '00' * 16; key = '00' * 32; last_used = 1; remote_id = '' }) } | ConvertTo-Json -Depth 5
+          # Packaged apps keep their own AppData copy, so write the sample file to both places.
+          foreach ($d in @("$env:APPDATA\Yansi", "$env:LOCALAPPDATA\Packages\$env:PFN\LocalCache\Roaming\Yansi")) {
+            New-Item -ItemType Directory $d -Force | Out-Null
+            [IO.File]::WriteAllText("$d\client.json", $seed)
+          }
+          Start-Process "shell:AppsFolder\$env:PFN!Yansi"
+          $h = [IntPtr]::Zero
+          for ($i = 0; $i -lt 30 -and $h -eq [IntPtr]::Zero; $i++) {
+            Start-Sleep 1
+            $p = Get-Process yansi -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+            if ($p) { $h = $p.MainWindowHandle }
+          }
+          if ($h -eq [IntPtr]::Zero) { throw "no window for the screenshots" }
+          function Save-Shot($file) {
             $r = New-Object P+RECT; [P]::GetWindowRect($h, [ref]$r) | Out-Null
             $bmp = New-Object System.Drawing.Bitmap ($r.R - $r.L), ($r.B - $r.T)
             [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($r.L, $r.T, 0, 0, $bmp.Size)
-            $bmp.Save($sz[2])
-            Write-Host "$($sz[2]): $($bmp.Width)x$($bmp.Height)"
+            $bmp.Save($file)
+            Write-Host "${file}: $($bmp.Width)x$($bmp.Height)"
           }
+          [P]::SetWindowPos($h, [IntPtr]::Zero, 100, 60, 1600, 900, 0x0044) | Out-Null
+          [P]::SetForegroundWindow($h) | Out-Null
+          Start-Sleep 6
+          Save-Shot 'store-shots\1-computers.png'
+          # The Settings button sits at the top right of the start screen.
+          [P]::SetCursorPos(100 + 1600 - 65, 60 + 67) | Out-Null
+          Start-Sleep 1
+          [P]::mouse_event(2, 0, 0, 0, [IntPtr]::Zero); Start-Sleep -Milliseconds 120; [P]::mouse_event(4, 0, 0, 0, [IntPtr]::Zero)
+          Start-Sleep 3
+          Save-Shot 'store-shots\2-settings.png'
           Stop-Process -Name yansi -Force
           Remove-AppxPackage (Get-AppxPackage '${{ inputs.name }}').PackageFullName
       - name: Upload screenshots
