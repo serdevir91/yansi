@@ -62,6 +62,6 @@ Windows hardware decode (Media Foundation / D3D11) if openh264 is slow, audio (S
 
 ## Android as host
 - `SharePanel.kt` (UI), `ShareService.kt` (media-projection foreground service; Android asks for consent at every start), `ScreenEncoder.kt`. One viewer at a time. Hosts announce `os=android`: viewers then send text instead of key codes and show Back/Home/Recents (key codes 0xF002..0xF004).
-- Remote control = accessibility service, `github` flavor only (`src/github/.../ControlService.kt`). The `play` flavor is view-only (`src/play/.../Control.kt`); camera and media projection need Play Console declarations before upload.
+- Remote control = accessibility service, `github` flavor only (`src/github/.../ControlService.kt`). The `play` flavor is view-only (`src/play/.../Control.kt`); its media-projection declaration (App content > foreground services, demo video `store/video/share_demo.mp4`, unlisted on YouTube) was filed 2027-01-02.
 - The picture size changes on rotation: a new SPS in a keyframe recreates the decoder (`Decoder.kt`) and the viewer follows it.
 - Headless input test: `cargo run -p clientcore --example drive` (commands in the file header). Test hosts: isolated short `HOME` (unix socket path limit) and another port; never the owner's running host.
