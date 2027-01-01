@@ -1,15 +1,17 @@
 # Yansi: agent notes
 
-History and old release notes: docs/HISTORY.md
+History and old release notes: docs/HISTORY.md. Read before touching them: docs/NOTES.md (host on-screen keyboard, Mac self-update, Android touch gestures).
 
-Low-latency remote desktop: macOS host, Windows/macOS/Android client, LAN or internet (iroh P2P). Rust workspace.
+Low-latency remote desktop: any device shows or controls any other. Hosts: macOS, Windows (experimental), Android. Viewers: macOS, Windows, Android. LAN or internet (iroh P2P). Rust workspace. No iOS or Linux client.
 Personal/LAN tool, not a store app (no IAP/review/update baseline).
 
 ## Layout
 - `proto/`: `crypto.rs` (hello v2 with mode + device id, HKDF, ChaCha20-Poly1305, sealed TCP framing), `pair.rs` (SPAKE2 6-digit code -> per-device key), `msg.rs` (control messages, `RemoteInfo` = host Remote ID), `fec.rs` (frame -> 400..1180-byte shards set by Hello.shard, Reed-Solomon FEC, reassembly).
-- `host/` (`yansi-host`, macOS; Windows experimental): OS code in `platform/` with the same names per OS (`platform/mod.rs`), so `server.rs`/`ui.rs`/`main.rs` are shared.
-  - macOS `platform/macos/`: `capture.rs` ScreenCaptureKit NV12 (`Frame` = retained CVPixelBuffer) -> `vt.rs` VideoToolbox H.264 (ConstrainedHigh, low-latency RC, no B-frames, IDR only on request); `input.rs` CGEvents; `clipboard.rs`; `login.rs` LaunchAgent; `ipc.rs` single-instance socket (`host.sock`: `show`, `pair`, `rstr`); `sys.rs` paths, permissions, caffeinate, restart.
-  - Windows `platform/windows/` (untested on hardware): `capture.rs` DXGI Desktop Duplication -> BGRA -> I420 (`platform/soft/yuv.rs`, BT.709 limited, drawn arrow cursor) -> `platform/soft/h264.rs` openh264 (screen-content RT, IDR on request, frame skipping only without a QP cap = internet); `input.rs` SendInput via `soft/keys.rs` (kVK -> scan codes, Cmd -> Ctrl, Control -> Win); `clipboard.rs` arboard + clipboard sequence number; `login.rs` HKCU Run key; `ipc.rs` 127.0.0.1 random port + token in `host.port`; `sys.rs` `%APPDATA%\Yansi Host` (+ `host.log`), SetThreadExecutionState, DPI awareness. `platform/soft/` also builds for `cargo test -p host -- platform::soft`.
+- `host/` (lib `yansi_host` + bin `yansi-host`; macOS, Windows experimental, Android through the lib): OS code in `platform/` with the same names per OS (`platform/mod.rs`), so `server.rs`/`ui.rs`/`main.rs` are shared.
+  - macOS `platform/macos/`: `capture.rs` ScreenCaptureKit NV12 (`Frame` = retained CVPixelBuffer) -> `vt.rs` VideoToolbox H.264 (ConstrainedHigh, low-latency RC, no B-frames, IDR only on request); `input.rs` CGEvents; `clipboard.rs`; `login.rs` LaunchAgent; `ipc.rs` single-instance socket (`host.sock`: `show`, `pair`, `link`, `rstr`); `sys.rs` paths, permissions, caffeinate, restart.
+  - Windows `platform/windows/` (capture, pairing and streaming tested on one Windows 11 laptop 2027-01-02; input not): `capture.rs` DXGI Desktop Duplication -> BGRA -> I420 (`platform/soft/yuv.rs`, BT.709 limited, drawn arrow cursor) -> `platform/soft/h264.rs` openh264 (screen-content RT, IDR on request, frame skipping only without a QP cap = internet); `input.rs` SendInput via `soft/keys.rs` (kVK -> scan codes, Cmd -> Ctrl, Control -> Win); `clipboard.rs` arboard + clipboard sequence number; `login.rs` HKCU Run key; `ipc.rs` 127.0.0.1 random port + token in `host.port`; `sys.rs` `%APPDATA%\Yansi Host` (+ `host.log`), SetThreadExecutionState, DPI awareness. `platform/soft/` also builds for `cargo test -p host -- platform::soft`.
+  - Android `platform/android/`: the phone as host. Frames come from Kotlin (`ScreenEncoder.kt` MediaProjection + MediaCodec), input goes back to `ControlService.kt`; JNI glue in `android/rust/src/host.rs`, `HostBridge.kt`.
+  - `platform/inbox.rs`: see "Pairing link" below.
   - `server.rs` handshake/pairing, packetise + seal + token-bucket pacing over UDP. `state.rs` settings/devices/pairing/status (JSON in `~/Library/Application Support/Yansi`). `ui.rs` eframe window + tray-icon menu, `main.rs` CLI.
   - `remote.rs` iroh endpoint (key `remote_key` 0600, ALPN `proto::REMOTE_ALPN`): each QUIC conn bridged to loopback (bi stream <-> TCP 127.0.0.1:port, datagrams <-> UDP), so `server.rs` sees a 127.0.0.1 peer; `label_for(peer)` gives "internet (direct/relay)". Keeps system awake if keep_awake.
   - Clipboard: text, change count polled every 300 ms, echo-guarded. `input.rs` also types Unicode text (Msg::Text, Android keyboard).
@@ -21,8 +23,9 @@ Personal/LAN tool, not a store app (no IAP/review/update baseline).
 
 ## Protocol
 - One port (default 9300) for TCP control and UDP video.
-- TCP: plaintext hello (MAGIC, VERSION=4, mode 0 session / 1 pair, device id, nonce), then every message sealed with the device key; first client message (Hello) proves the key. Device id all-zero = legacy master key file (off unless created in Advanced). Pair mode only while the Mac shows a code (2 min, 3 wrong codes close it). Max 4 unauthenticated connections; failed auth waits 1 s. Pings every 500 ms give RTT + host-client clock offset.
+- TCP: plaintext hello (MAGIC, VERSION=4, mode 0 session / 1 pair, device id, nonce), then every message sealed with the device key; first client message (Hello) proves the key. Device id all-zero = legacy master key file (off unless created in Advanced). Pair mode only while the host shows a code (2 min, 3 wrong codes close it). Max 4 unauthenticated connections; failed auth waits 1 s. Pings every 500 ms give RTT + host-client clock offset.
 - UDP: `kind u8 | counter u64` clear (AAD) + sealed payload. Client sends sealed punch packets; host streams only to the latest authenticated punch address (counter must increase).
+- Capture watchdog (`server.rs`): SCK stops for good when a display disappears (AutoDesk virtual screens restart, monitor plugged in); the session re-picks the display by settings index every 250 ms, restarts at the same size, forces a keyframe and rebuilds the Injector. Never drop this: without it the client freezes.
 - Loss: incomplete frame (FEC failed) -> client drops until next keyframe and asks for one (max every 250 ms). Host re-encodes last buffer on static screen, 2 refinement encodes after 150 ms idle.
 
 ## Commands
@@ -52,14 +55,13 @@ Windows hardware decode (Media Foundation / D3D11) if openh264 is slow, audio (S
 - Store assets in gitignored `store/`. Screenshots: `playdebug` build, launch with `--ez demo true` (debug-only made-up computers), then `store_tools/frame_screenshots.py --app yansi`.
 - Themes: system/light/dark/amoled via `Palette.apply` (MainActivity companion colours are vars).
 
-## Host on-screen keyboard (1.0.4)
-- Client "Keyboard" sends `Msg::Key { keycode: KEY_TOGGLE_OSK (0xF001) }` (key down only); no new tag, so older hosts ignore it. "Type" = phone keyboard.
-- macOS `platform/macos/osk.rs`: no public API. Opens the System Settings pane link with `open -g`, presses AX id `AX_VIRTUAL_KEYBOARD` (fallback row `AX_FEATURE_KEYBOARD` when the link stops on the Accessibility overview), confirms turn-off with sheet button `action-button-1`, then quits System Settings (or hides it if it was open). Test: `yansi-host osk` (signed, Accessibility-trusted bundle; `open -W -n <app> --args osk`, not `launchctl submit`, which relaunches the job).
-- Windows `platform/windows/osk.rs`: `cmd /C start "" osk.exe` / `taskkill /IM osk.exe` (untested on a PC).
+## Pairing link and two-way pairing (1.1.0)
+- QR = `yansi://pair?c=<6 digits>&n=<name>&a=<ip:port,...>&r=<remote id>` (`proto/src/link.rs`), then normal SPAKE2 pairing. Shown by every host, scanned by `ScanActivity.kt`; desktop viewers take the link as argument or in the address field. `yansi-host pair` prints it.
+- Offer: the pairing side can send its own host entry, so one scan pairs both ways. A desktop host drops it as `inbox/*.link` in the viewer's config folder; `client/src/config.rs` imports it.
+- All additive, `proto::VERSION` stays 4; 1.0.6 peers still connect. The pairing hello carries a random install id (was zeros), so re-pairing replaces the entry and a second device with the same name gets its own ("X 2").
 
-## Mac self-update (1.0.5)
-- Host `host/src/update.rs`: GitHub latest -> `yansi-host-<v>-macos-arm64.tar.gz` + `SHA256SUMS.txt` (required), unpack, check `--version`, swap `Contents/MacOS/yansi-host` + Info.plist version (backups `.old`, rolled back on failure), re-sign with `~/Library/Application Support/Yansi/signing` identity (as install_host.sh, keeps TCC grants), exec same args (same PID). Auto check 60 s after start, then every 6 h; `Settings.auto_update` (default on) installs only with no session. Windows host: opens the page.
-- Client `client/src/update.rs`: macOS asset `yansi-<v>-macos-arm64.tar.gz` (not `yansi-host-`), SHA check, replace current exe, exec. `yansi --update` = check + install from CLI.
-
-## Android touch gestures (1.0.5)
-- `Gestures.kt` (actions + slots + defaults), prefs in `Store` (`g_<slot>`, scroll_mode wheel/smooth/off, scroll_speed %, scroll_reverse, pinch view/host/off), Settings > Touch gestures, logic in `StreamActivity.InputView` (`scrollBy`, `gesture()`, three-finger tap/swipe). Wheel = fractional line deltas (`pixels=false`, host keeps fractions), ~18 dp per notch at 100 %.
+## Android as host
+- `SharePanel.kt` (UI), `ShareService.kt` (media-projection foreground service; Android asks for consent at every start), `ScreenEncoder.kt`. One viewer at a time. Hosts announce `os=android`: viewers then send text instead of key codes and show Back/Home/Recents (key codes 0xF002..0xF004).
+- Remote control = accessibility service, `github` flavor only (`src/github/.../ControlService.kt`). The `play` flavor is view-only (`src/play/.../Control.kt`); camera and media projection need Play Console declarations before upload.
+- The picture size changes on rotation: a new SPS in a keyframe recreates the decoder (`Decoder.kt`) and the viewer follows it.
+- Headless input test: `cargo run -p clientcore --example drive` (commands in the file header). Test hosts: isolated short `HOME` (unix socket path limit) and another port; never the owner's running host.

@@ -30,7 +30,11 @@ pub fn request(cmd: &[u8; 4], _reply: bool) -> std::io::Result<String> {
     let mut out = String::new();
     s.read_to_string(&mut out)?;
     // Only a real host answers like this (a stale port may now belong to another program).
-    let valid = if cmd == b"pair" { out.len() == 6 && out.bytes().all(|b| b.is_ascii_digit()) } else { out == "ok" };
+    let valid = match cmd {
+        b"pair" => out.len() == 6 && out.bytes().all(|b| b.is_ascii_digit()),
+        b"link" => proto::link::is_link(&out),
+        _ => out == "ok",
+    };
     if !valid {
         return Err(std::io::Error::other("no valid answer from Yansi Host"));
     }

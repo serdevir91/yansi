@@ -88,6 +88,8 @@ pub struct Config {
     pub hosts: Vec<SavedHost>,
     pub settings: Settings,
     pub legacy_imported: bool,
+    /// Random id of this installation (hex), sent when pairing.
+    pub install_id: String,
 }
 
 /// Windows: %APPDATA%\Yansi\client.json, macOS: ~/Library/Application Support/Yansi/client.json.
@@ -110,6 +112,10 @@ impl Config {
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
+        if proto::pair::unhex::<16>(&c.install_id).is_none() {
+            c.install_id = proto::pair::hex(&proto::crypto::random_nonce()[..16]);
+            c.save();
+        }
         if !c.legacy_imported {
             c.import_legacy();
             c.legacy_imported = true;
@@ -166,12 +172,60 @@ impl Config {
         }
     }
 
-    /// Add or replace (same Mac name or same address) a paired host.
-    pub fn upsert(&mut self, h: SavedHost) {
-        self.hosts.retain(|x| x.name != h.name && (h.addr.is_empty() || x.addr != h.addr));
-        self.hosts.push(h);
-        self.save();
+    /// Take in devices Yansi Host on this computer got at pairing (see host `platform/inbox.rs`).
+    /// Returns their names.
+    pub fn import_inbox(&mut self) -> Vec<String> {
+        let Some(dir) = config_path().parent().map(|d| d.join("inbox")) else { return Vec::new() };
+        let mut names = Vec::new();
+        for f in std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()) {
+            if f.extension().is_none_or(|e| e != "link") {
+                continue;
+            }
+            let link = std::fs::read_to_string(&f).ok().and_then(|t| proto::link::PairLink::parse(&t).ok());
+            if let Some(l) = link {
+                if let Some((id, key)) = l.grant {
+                    names.push(l.name.clone());
+                    self.upsert(SavedHost {
+                        name: l.name,
+                        addr: l.addrs.into_iter().next().unwrap_or_default(),
+                        device_id: proto::pair::hex(&id),
+                        key: proto::pair::hex(&key),
+                        last_used: 0,
+                        remote_id: l.remote_id,
+                    });
+                }
+            }
+            let _ = std::fs::remove_file(f);
+        }
+        names
     }
+
+    /// Add or replace (same Mac name or same address) a paired host.
+    /// Save a paired device in place of its old entry. Returns it as saved.
+    pub fn upsert(&mut self, h: SavedHost) -> SavedHost {
+        let h = put(&mut self.hosts, h);
+        self.save();
+        h
+    }
+}
+
+/// Same remote id or address = the same device. So is the same name, unless the remote ids say
+/// these are two devices (two phones of one model): then the new one gets a number.
+fn put(hosts: &mut Vec<SavedHost>, mut h: SavedHost) -> SavedHost {
+    hosts.retain(|x| {
+        let same_id = !h.remote_id.is_empty() && x.remote_id == h.remote_id;
+        let same_addr = !h.addr.is_empty() && x.addr == h.addr;
+        let same_name = x.name == h.name && (h.remote_id.is_empty() || x.remote_id.is_empty());
+        !(same_id || same_addr || same_name)
+    });
+    let base = h.name.clone();
+    let mut n = 2;
+    while hosts.iter().any(|x| x.name == h.name) {
+        h.name = format!("{base} {n}");
+        n += 1;
+    }
+    hosts.push(h.clone());
+    h
 }
 
 /// This computer's name, sent to the Mac at pairing.
@@ -191,3 +245,34 @@ pub fn device_name() -> String {
 }
 
 pub use clientcore::discover;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn host(name: &str, addr: &str, remote_id: &str) -> SavedHost {
+        SavedHost { name: name.into(), addr: addr.into(), device_id: String::new(), key: String::new(), last_used: 0, remote_id: remote_id.into() }
+    }
+
+    #[test]
+    fn two_phones_of_one_model_both_stay() {
+        let mut l = Vec::new();
+        put(&mut l, host("Pixel 9", "10.0.0.5:9300", "aa"));
+        put(&mut l, host("Pixel 9", "10.0.0.6:9300", "bb"));
+        let names: Vec<_> = l.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(names, ["Pixel 9", "Pixel 9 2"]);
+        // Paired again from a new address: still two entries.
+        put(&mut l, host("Pixel 9", "10.0.0.9:9300", "aa"));
+        assert_eq!(l.len(), 2);
+        assert!(l.iter().any(|h| h.name == "Pixel 9" && h.remote_id == "aa" && h.addr == "10.0.0.9:9300"));
+    }
+
+    #[test]
+    fn pairing_again_replaces_the_old_entry() {
+        let mut l = vec![host("Mac", "10.0.0.5:9300", "")];
+        put(&mut l, host("Mac", "10.0.0.7:9300", "aa"));
+        assert_eq!(l.len(), 1);
+        put(&mut l, host("Renamed", "10.0.0.7:9300", "cc"));
+        assert_eq!(l.len(), 1);
+    }
+}

@@ -12,11 +12,12 @@ import java.nio.ByteOrder
  * Pulls Annex-B H.264 frames from the Rust core and decodes them with the hardware
  * decoder straight onto the Surface. Every frame is shown as soon as it is decoded.
  */
-class Decoder(private val handle: Long, private val surface: Surface, private val onClosed: () -> Unit) : Thread("yansi-decode") {
+class Decoder(private val handle: Long, private val surface: Surface, private val onSize: (Int, Int) -> Unit, private val onClosed: () -> Unit) : Thread("yansi-decode") {
     @Volatile var running = true
     @Volatile var framesShown = 0L
     @Volatile var decodeUsSum = 0L
-    private var codec: MediaCodec? = null
+    @Volatile private var codec: MediaCodec? = null
+    private var sps: ByteArray? = null
     private var buf: ByteBuffer = ByteBuffer.allocateDirect(2 shl 20).order(ByteOrder.nativeOrder())
     private var pts = 0L
     private val queuedAt = java.util.concurrent.ConcurrentHashMap<Long, Long>()
@@ -36,9 +37,12 @@ class Decoder(private val handle: Long, private val surface: Surface, private va
             buf.position(0)
             buf.get(data, 0, n)
             try {
+                // A phone that turned sends a picture of another shape: start a fresh decoder for it.
+                if (key && codec != null && !spsOf(data).contentEquals(sps)) release()
                 if (codec == null) {
                     if (!key) { Native.requestKeyframe(handle); continue }
                     codec = create(data) ?: continue
+                    sps = spsOf(data)
                     startOutput(codec!!)
                 }
                 feed(data, key)
@@ -50,6 +54,8 @@ class Decoder(private val handle: Long, private val surface: Surface, private va
         }
         release()
     }
+
+    private fun spsOf(d: ByteArray) = splitNals(d).firstOrNull { it.size > 4 && (it[4].toInt() and 0x1F) == 7 }
 
     private fun create(keyframe: ByteArray): MediaCodec? {
         val nals = splitNals(keyframe)
@@ -114,6 +120,12 @@ class Decoder(private val handle: Long, private val surface: Surface, private va
                         queuedAt.remove(info.presentationTimeUs)?.let { decodeUsSum += (System.nanoTime() - it) / 1000 }
                         c.releaseOutputBuffer(idx, true)
                         framesShown++
+                    } else if (idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        val f = c.outputFormat
+                        val crop = f.containsKey("crop-right") && f.containsKey("crop-left") && f.containsKey("crop-bottom") && f.containsKey("crop-top")
+                        val w = if (crop) f.getInteger("crop-right") - f.getInteger("crop-left") + 1 else f.getInteger(MediaFormat.KEY_WIDTH)
+                        val h = if (crop) f.getInteger("crop-bottom") - f.getInteger("crop-top") + 1 else f.getInteger(MediaFormat.KEY_HEIGHT)
+                        onSize(w, h)
                     }
                 } catch (_: Exception) {
                     break

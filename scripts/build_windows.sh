@@ -12,7 +12,13 @@ export CXXSTDLIB_x86_64_pc_windows_gnu="static=stdc++"
 LIBDIR=$(dirname "$(x86_64-w64-mingw32-g++ -print-file-name=libstdc++.a)")
 export RUSTFLAGS="-L native=$LIBDIR --remap-path-prefix=$HOME=~ -C link-arg=-s"
 cd "$ROOT"
-cargo build --release -p client --target $T 2>&1 | grep -E "^error|error:" -A6 || true
+LOG=$(mktemp -t yansi-win)
+trap 'rm -f "$LOG"' EXIT
+# Fail on a build error: never package an old exe.
+if ! cargo build --release -p client --target $T >"$LOG" 2>&1; then
+  grep -E "^(error|warning)" -A8 "$LOG" || tail -40 "$LOG"
+  echo "ERROR: Windows viewer build failed"; exit 1
+fi
 mkdir -p dist/windows
 cp target/$T/release/yansi.exe dist/windows/yansi.exe
 if x86_64-w64-mingw32-objdump -p dist/windows/yansi.exe | grep -qiE "libstdc|libgcc|libwinpthread"; then

@@ -55,7 +55,7 @@ pub fn with_tray_icon(b: tray_icon::TrayIconBuilder, icon: tray_icon::Icon) -> t
 pub const TRAY_CLOSE_NOTE: &str = "Closing this window keeps Yansi running in the notification area (tray).";
 
 /// Pairing card hint.
-pub const PAIR_NOTE: &str = "Connect a Mac, an Android device or another Windows PC with a 6-digit code. No keys to copy.";
+pub const PAIR_NOTE: &str = "Connect a phone by scanning a QR code, or any other device with a 6-digit code.";
 
 pub const FIREWALL_NOTE: Option<&str> = Some(
     "The first time Yansi Host listens, Windows Firewall asks whether to allow it. Allow it on \

@@ -90,8 +90,8 @@ pub fn open(remote_id: &str, relay: &str) -> Result<Bridge> {
     runtime().block_on(async move {
         let conn = tokio::time::timeout(Duration::from_secs(20), ep.connect(id, proto::REMOTE_ALPN))
             .await
-            .context("the Mac did not answer over the internet (is it on and online?)")?
-            .context("cannot reach the Mac over the internet")?;
+            .context("the other device did not answer over the internet (is it on, online and sharing?)")?
+            .context("cannot reach the other device over the internet")?;
         let (mut q_send, mut q_recv) = conn.open_bi().await.context("open stream")?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let tcp = listener.local_addr()?;

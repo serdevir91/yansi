@@ -190,7 +190,7 @@ fn launcher(app: &mut App, ui: &mut egui::Ui) {
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Yansi").size(28.0).strong().color(TEXT));
-                ui.label(RichText::new("control your Mac from here").color(DIM));
+                ui.label(RichText::new("your other devices, on this screen").color(DIM));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let label = if app.show_settings { "Close settings" } else { "Settings" };
                     if ui.button(label).clicked() {
@@ -223,6 +223,7 @@ fn launcher(app: &mut App, ui: &mut egui::Ui) {
                 saved_hosts(app, ui);
                 discovered(app, ui);
                 add_by_address(app, ui);
+                share_card(app, ui);
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
@@ -243,10 +244,10 @@ fn online(app: &App, ip: Option<std::net::IpAddr>, name: &str) -> bool {
 }
 
 fn saved_hosts(app: &mut App, ui: &mut egui::Ui) {
-    section(ui, "Your Macs");
+    section(ui, "Your devices");
     if app.cfg.hosts.is_empty() {
         card(ui, |ui| {
-            ui.label(RichText::new("No Macs yet. Pair one from the list below.").color(DIM));
+            ui.label(RichText::new("Nothing paired yet. Pair a device from the list below.").color(DIM));
         });
         return;
     }
@@ -305,7 +306,7 @@ fn saved_hosts(app: &mut App, ui: &mut egui::Ui) {
 fn discovered(app: &mut App, ui: &mut egui::Ui) {
     ui.add_space(12.0);
     ui.horizontal(|ui| {
-        ui.label(RichText::new("MACS ON THIS NETWORK").size(12.0).strong().color(DIM));
+        ui.label(RichText::new("ON THIS NETWORK").size(12.0).strong().color(DIM));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if app.discovering {
                 ui.spinner();
@@ -324,11 +325,11 @@ fn discovered(app: &mut App, ui: &mut egui::Ui) {
     if new.is_empty() {
         card(ui, |ui| {
             let t = if app.discovering {
-                "Looking for Macs running Yansi Host..."
+                "Looking for computers and phones..."
             } else if app.discovered.is_empty() {
-                "No Mac found. Is Yansi Host running on the Mac, on the same network?"
+                "Nothing found. Start Yansi Host on the other computer, or tap Share this screen in Yansi on the phone."
             } else {
-                "All Macs found here are already paired."
+                "Every device found here is already paired."
             };
             ui.label(RichText::new(t).color(DIM));
         });
@@ -353,13 +354,13 @@ fn discovered(app: &mut App, ui: &mut egui::Ui) {
 }
 
 fn add_by_address(app: &mut App, ui: &mut egui::Ui) {
-    section(ui, "Add a Mac by address");
+    section(ui, "Add a device");
     card(ui, |ui| {
         ui.horizontal(|ui| {
             let field_w = (ui.available_width() - 90.0).clamp(200.0, 520.0);
             let r = ui.add(
                 egui::TextEdit::singleline(&mut app.add_addr)
-                    .hint_text("192.168.1.20, mac.local or Remote ID")
+                    .hint_text("Address, Remote ID or pairing link")
                     .desired_width(field_w),
             );
             let go = ui.add_enabled(!app.add_addr.trim().is_empty(), primary("Pair")).clicked()
@@ -370,9 +371,29 @@ fn add_by_address(app: &mut App, ui: &mut egui::Ui) {
             }
         });
         ui.label(note(
-            "IP address, or the Remote ID shown on the Mac. Use this when the Mac is not found automatically \
-             (another subnet, VPN, or outside this network).",
+            "For a device that is not in the list (other network, VPN). A pairing link, copied in Yansi on the \
+             other device, needs no code.",
         ));
+    });
+}
+
+/// The other direction: this computer's screen on a phone or another computer.
+fn share_card(app: &mut App, ui: &mut egui::Ui) {
+    section(ui, "This computer's screen");
+    card(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width((ui.available_width() - 190.0).max(160.0));
+                ui.label(RichText::new("Show it on a phone or another computer").size(16.0).strong().color(TEXT));
+                ui.label(note("Yansi Host shows a QR code: scan it with Yansi on the phone. One scan pairs both ways."));
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let label = if app.host_here { "Open Yansi Host" } else { "Get Yansi Host" };
+                if ui.button(label).clicked() {
+                    app.actions.push(Action::ShareThisComputer);
+                }
+            });
+        });
     });
 }
 
@@ -393,8 +414,10 @@ fn pair_dialog(app: &mut App, ui: &mut egui::Ui) {
             ui.set_width(400.0);
             ui.label(RichText::new(format!("Pair with {}", short_id(&p.name))).size(19.0).strong().color(TEXT));
             ui.add_space(6.0);
-            ui.label("1. On the Mac, click the Yansi icon in the menu bar and choose Pair New Device.");
-            ui.label("2. Type the 6-digit code it shows:");
+            if !p.busy || !proto::link::is_link(&p.addr) {
+                ui.label("1. On a computer: click the Yansi Host icon (menu bar or tray), then Pair New Device. On a phone: open Yansi, then Share this screen.");
+                ui.label("2. Type the 6-digit code it shows:");
+            }
             ui.add_space(8.0);
             let r = ui.add_enabled(
                 !p.busy,
@@ -480,11 +503,11 @@ fn settings(app: &mut App, ui: &mut egui::Ui) {
         ui.label(note("Leave empty to use the public relays."));
 
         section(ui, "Keyboard");
-        ui.checkbox(&mut s.swap_ctrl_cmd, "Ctrl works as Cmd (Ctrl+C copies)");
+        ui.checkbox(&mut s.swap_ctrl_cmd, "Ctrl works as Cmd on a Mac (Ctrl+C copies)");
         ui.checkbox(&mut s.iso_swap, "Swap the < > key and the key under Esc");
 
         section(ui, "Clipboard");
-        ui.checkbox(&mut s.share_clipboard, "Share copied text with the Mac (both ways)");
+        ui.checkbox(&mut s.share_clipboard, "Share copied text with the other device (both ways)");
 
         section(ui, "Window");
         ui.checkbox(&mut s.fullscreen, "Go fullscreen when connected");
@@ -617,6 +640,7 @@ fn overlay(app: &mut App, ui: &mut egui::Ui) {
     let path = s.conn.path_label();
     let internet = path.contains("internet");
     let live = app.live.clone();
+    let phone = app.phone();
     egui::Window::new("menu")
         .title_bar(false)
         .resizable(false)
@@ -687,6 +711,20 @@ fn overlay(app: &mut App, ui: &mut egui::Ui) {
                     app.actions.push(Action::SaveConfig);
                 }
             }
+            if phone {
+                ui.horizontal(|ui| {
+                    for (label, key) in [
+                        ("Back", proto::msg::KEY_PHONE_BACK),
+                        ("Home", proto::msg::KEY_PHONE_HOME),
+                        ("Recent apps", proto::msg::KEY_PHONE_RECENTS),
+                    ] {
+                        if ui.button(label).clicked() {
+                            app.actions.push(Action::Tap(key));
+                        }
+                    }
+                });
+                ui.label(note("In the picture: right click = Back, middle click = Home, Esc = Back."));
+            }
             if ui.checkbox(&mut app.cfg.settings.swap_ctrl_cmd, "Ctrl works as Cmd").changed() {
                 app.actions.push(Action::SaveConfig);
             }
@@ -695,7 +733,7 @@ fn overlay(app: &mut App, ui: &mut egui::Ui) {
             }
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                if ui.add(primary("Back to Mac")).clicked() {
+                if ui.add(primary("Back")).clicked() {
                     app.actions.push(Action::CloseMenu);
                 }
                 if ui.button("Fullscreen").clicked() {
@@ -707,6 +745,6 @@ fn overlay(app: &mut App, ui: &mut egui::Ui) {
                     }
                 });
             });
-            ui.label(note("Esc or Ctrl + Alt + Shift + M returns to the Mac."));
+            ui.label(note("Esc or Ctrl + Alt + Shift + M closes this menu."));
         });
 }

@@ -4,6 +4,7 @@
 mod config;
 mod keymap;
 mod render;
+mod share;
 mod ui;
 mod update;
 #[cfg(windows)]
@@ -27,9 +28,9 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
 #[derive(Parser, Clone)]
-#[command(name = "yansi", version, about = "Yansi client: low-latency remote control of a Mac")]
+#[command(name = "yansi", version, about = "Yansi: see and control your other computers and phones")]
 struct Args {
-    /// Connect to this Mac right away (a saved name or address).
+    /// Connect to this device right away (a saved name or address), or pair with a pairing link.
     host: Option<String>,
     /// Pair with HOST using the 6-digit code it shows, then connect.
     #[arg(long)]
@@ -99,6 +100,10 @@ pub enum Action {
     OpenPair { name: String, addr: String },
     SubmitPair,
     Discover,
+    /// Open Yansi Host, or where to get it.
+    ShareThisComputer,
+    /// Press and release a key on the other side (phone buttons).
+    Tap(u16),
     Disconnect,
     SetBitrate(u32),
     ToggleFullscreen,
@@ -143,6 +148,11 @@ pub struct App {
     last_lost: u64,
     last_fec: u64,
     mods_down: [bool; 3], // ctrl, alt, shift (for hotkeys)
+    /// Cmd / Win held (to tell shortcuts from text).
+    super_down: bool,
+    last_inbox: Instant,
+    /// Yansi Host is installed on this computer.
+    pub host_here: bool,
     /// Windows keyboard hook installed / currently routing keys to the Mac.
     hook_ok: bool,
     hook_on: Option<(bool, bool)>,
@@ -197,7 +207,7 @@ impl App {
 
     fn start_connect(&mut self, h: SavedHost) {
         let Some(key) = h.key() else {
-            self.banner = Some(("This saved Mac has a broken key. Forget it and pair again.".into(), true));
+            self.banner = Some(("This saved device has a broken key. Forget it and pair again.".into(), true));
             return;
         };
         self.sid += 1;
@@ -233,30 +243,56 @@ impl App {
         let (addr, code, name) = (p.addr.clone(), p.code.clone(), config::device_name());
         let relay = self.cfg.settings.relay_url.clone();
         let proxy = self.proxy.clone();
+        let install = proto::pair::unhex::<16>(&self.cfg.install_id).unwrap_or_default();
         std::thread::spawn(move || {
-            let t = net::Target { lan: &addr, remote_id: "", relay: &relay };
-            let rid = if clientcore::remote::is_remote_id(&addr) { addr.trim().to_lowercase() } else { String::new() };
-            let r = net::pair(&t, &code, &name)
-                .map(|(sa, p)| SavedHost {
-                    name: p.host_name,
-                    addr: sa.map(|a| a.to_string()).unwrap_or_default(),
-                    device_id: proto::pair::hex(&p.device_id),
-                    key: proto::pair::hex(&p.key),
-                    last_used: 0,
-                    remote_id: rid,
-                })
+            let r = pair_with(&addr, &code, &name, &relay, &install)
                 .map_err(|e| {
                     let t = format!("{e:#}");
                     if t.contains("wrong code") || t.contains("code") && t.contains("wrong") {
-                        "Wrong code. Check the code on the Mac and try again.".to_string()
+                        "Wrong code. Check the code on the other device and try again.".to_string()
                     } else if t.contains("6 digits") {
                         "The code has 6 digits.".to_string()
                     } else {
-                        format!("Pairing failed. Make sure the Mac shows a pairing code (menu bar icon > Pair New Device). ({t})")
+                        format!("Pairing failed. Make sure the other device shows a pairing code. ({t})")
                     }
                 });
             let _ = proxy.send_event(UserEvent::Paired(r));
         });
+    }
+
+    /// Ask for the code, or pair right away when `addr` is a whole pairing link.
+    fn open_pair(&mut self, name: String, addr: String) {
+        let mut d = PairDialog { name, addr, code: String::new(), busy: false, error: None, focus: true };
+        if proto::link::is_link(&d.addr) {
+            match proto::link::PairLink::parse(&d.addr) {
+                Ok(l) => {
+                    d.name = l.name;
+                    d.code = l.code;
+                    d.focus = false;
+                    self.pair = Some(d);
+                    self.add_addr.clear();
+                    self.submit_pair();
+                }
+                Err(e) => self.banner = Some((format!("{e:#}"), true)),
+            }
+            return;
+        }
+        self.pair = Some(d);
+    }
+
+    /// The other side is a phone: type text, show phone buttons.
+    pub fn phone(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| s.conn.android.load(Ordering::Relaxed))
+    }
+
+    /// Phones that scanned this computer's code and let it open their screen.
+    fn import_inbox(&mut self) {
+        self.last_inbox = Instant::now();
+        let new = self.cfg.import_inbox();
+        if let Some(n) = new.last() {
+            self.banner = Some((format!("{n} can be opened here while it shares its screen."), false));
+            self.redraw();
+        }
     }
 
     fn end_session(&mut self, banner: Option<(String, bool)>) {
@@ -332,7 +368,16 @@ impl App {
                     self.confirm_forget = None;
                 }
                 Action::OpenPair { name, addr } => {
-                    self.pair = Some(PairDialog { name, addr, code: String::new(), busy: false, error: None, focus: true });
+                    self.open_pair(name, addr);
+                }
+                Action::ShareThisComputer => {
+                    if let Err(e) = share::open_host() {
+                        self.banner = Some((e, true));
+                    }
+                }
+                Action::Tap(keycode) => {
+                    self.send(Msg::Key { keycode, down: true });
+                    self.send(Msg::Key { keycode, down: false });
                 }
                 Action::SubmitPair => self.submit_pair(),
                 Action::Discover => self.discover(),
@@ -368,6 +413,10 @@ impl App {
                     self.cfg.save();
                 }
             }
+        }
+        // A phone that was turned sends another shape than it announced.
+        if let (Some(s), Some((w, h))) = (&mut self.session, self.renderer.as_ref().and_then(|r| r.picture())) {
+            (s.conn.width, s.conn.height) = (w, h);
         }
         let Some(s) = &self.session else { return };
         let st = &s.conn.stats;
@@ -480,6 +529,16 @@ impl App {
                 if self.hotkey_key(code, down) {
                     return;
                 }
+                // A phone has no keyboard layout of its own: send what this keyboard types.
+                // AltGr (Ctrl+Alt on Windows) makes characters too, plain Ctrl or Cmd shortcuts.
+                if self.phone() && !self.super_down && self.mods_down[0] <= self.mods_down[1] {
+                    if let Some(t) = event.text.as_ref().filter(|t| !t.chars().any(char::is_control)) {
+                        if down {
+                            self.send(Msg::Text { text: t.to_string() });
+                        }
+                        return;
+                    }
+                }
                 let Some(mut mac) = keymap::mac_keycode(code) else { return };
                 if self.cfg.settings.swap_ctrl_cmd {
                     mac = keymap::swap_ctrl_cmd(mac);
@@ -506,6 +565,7 @@ impl App {
             KeyCode::ControlLeft | KeyCode::ControlRight => self.mods_down[0] = down,
             KeyCode::AltLeft | KeyCode::AltRight => self.mods_down[1] = down,
             KeyCode::ShiftLeft | KeyCode::ShiftRight => self.mods_down[2] = down,
+            KeyCode::SuperLeft | KeyCode::SuperRight => self.super_down = down,
             _ => {}
         }
         if !(down && self.hotkey()) {
@@ -605,8 +665,8 @@ impl ApplicationHandler<UserEvent> for App {
                 match r {
                     Ok(h) => {
                         self.pair = None;
+                        let h = self.cfg.upsert(h);
                         self.banner = Some((format!("Paired with {}.", h.name), false));
-                        self.cfg.upsert(h.clone());
                         self.start_connect(h);
                     }
                     Err(e) => {
@@ -627,7 +687,7 @@ impl ApplicationHandler<UserEvent> for App {
                 // Only when the saved address no longer answers under that name.
                 let mut changed = false;
                 for h in &mut self.cfg.hosts {
-                    if h.device_id == proto::pair::hex(&[0u8; 16]) {
+                    if h.device_id == proto::pair::hex(&[0u8; 16]) || h.ip().is_some_and(|ip| ip.is_loopback()) {
                         continue;
                     }
                     let seen: Vec<_> = self.discovered.iter().filter(|(_, n)| *n == h.name).map(|(a, _)| *a).collect();
@@ -648,6 +708,9 @@ impl ApplicationHandler<UserEvent> for App {
         self.sync_hook();
         if self.session.is_none() && self.renderer.is_some() && self.last_discover.elapsed() > Duration::from_secs(15) {
             self.discover();
+        }
+        if self.session.is_none() && self.last_inbox.elapsed() > Duration::from_secs(3) {
+            self.import_inbox();
         }
         if let Some(t) = self.next_repaint {
             if Instant::now() >= t {
@@ -702,6 +765,7 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::RedrawRequested => self.paint(),
             WindowEvent::Focused(false) => {
                 self.mods_down = [false; 3];
+                self.super_down = false;
                 self.send(Msg::ReleaseAll);
             }
             _ => {}
@@ -731,7 +795,8 @@ impl App {
             return;
         }
         let s = &self.cfg.settings;
-        let want = self.session.is_some() && !self.menu_open && !s.view_only;
+        // Phones get typed text, which the hook cannot see.
+        let want = self.session.is_some() && !self.menu_open && !s.view_only && !self.phone();
         let key = want.then_some((s.swap_ctrl_cmd, s.iso_swap));
         if key == self.hook_on {
             return;
@@ -851,6 +916,26 @@ fn spawn_decoder(sid: u64, conn_frames: std::sync::mpsc::Receiver<proto::fec::Fr
     });
 }
 
+/// Pair with `addr` (address, Remote ID or pairing link).
+fn pair_with(addr: &str, code: &str, name: &str, relay: &str, install: &[u8; 16]) -> Result<SavedHost> {
+    let (d, first, rid) = if proto::link::is_link(addr) {
+        let l = proto::link::PairLink::parse(addr)?;
+        let d = net::pair_link(&l, relay, name, install, None)?;
+        (d, l.addrs.first().cloned().unwrap_or_default(), l.remote_id)
+    } else {
+        let rid = if clientcore::remote::is_remote_id(addr) { addr.trim().to_lowercase() } else { String::new() };
+        (net::pair(&net::Target { lan: addr, remote_id: "", relay }, code, name, install, None)?, String::new(), rid)
+    };
+    Ok(SavedHost {
+        name: d.paired.host_name,
+        addr: d.addr.map(|a| a.to_string()).unwrap_or(first),
+        device_id: proto::pair::hex(&d.paired.device_id),
+        key: proto::pair::hex(&d.paired.key),
+        last_used: 0,
+        remote_id: rid,
+    })
+}
+
 /// Two-way clipboard text sync for one session.
 fn spawn_clipboard(conn: &mut Conn) {
     let host_msgs = std::mem::replace(&mut conn.host_msgs, std::sync::mpsc::channel().1);
@@ -911,6 +996,8 @@ fn run() -> Result<()> {
                 last_used: 0,
                 remote_id: String::new(),
             });
+        } else if proto::link::is_link(h) {
+            initial_pair = Some((h.clone(), String::new()));
         } else if let Some(saved) = cfg.hosts.iter().find(|x| x.name.eq_ignore_ascii_case(h) || x.addr == *h) {
             initial_connect = Some(saved.clone());
         }
@@ -957,6 +1044,9 @@ fn run() -> Result<()> {
         last_lost: 0,
         last_fec: 0,
         mods_down: [false; 3],
+        super_down: false,
+        last_inbox: Instant::now(),
+        host_here: share::host_path().is_some(),
         hook_ok: false,
         hook_on: None,
         buttons_held: 0,
@@ -964,9 +1054,14 @@ fn run() -> Result<()> {
     if let Some(h) = initial_connect {
         app.start_connect(h);
     } else if let Some((addr, code)) = initial_pair {
-        app.pair = Some(PairDialog { name: addr.clone(), addr, code, busy: false, error: None, focus: false });
-        app.submit_pair();
+        if code.is_empty() {
+            app.open_pair(addr.clone(), addr);
+        } else {
+            app.pair = Some(PairDialog { name: addr.clone(), addr, code, busy: false, error: None, focus: false });
+            app.submit_pair();
+        }
     }
+    app.import_inbox();
     app.discover();
     event_loop.run_app(&mut app)?;
     app.end_session(None);

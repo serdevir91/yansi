@@ -149,3 +149,8 @@ pub fn set_socket_buffers(s: &std::net::UdpSocket) {
         setsockopt(sock, SOL_SOCKET, SO_RCVBUF, Some(&size));
     }
 }
+
+/// The viewer keeps its files in %APPDATA%\Yansi, next to our "Yansi Host".
+pub fn save_offer(offer: &proto::link::PairLink) -> bool {
+    crate::platform::inbox::save(data_dir().with_file_name("Yansi"), offer)
+}

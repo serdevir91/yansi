@@ -109,6 +109,12 @@ const MAX_LONG: f32 = 3840.0;
 const MAX_SHORT: f32 = 2160.0;
 
 /// Stream size for `scale`: even numbers, shrunk further to fit the encoder's limit.
+/// Desktop Duplication recovers from mode changes itself (ACCESS_LOST), so an
+/// output index stays valid.
+pub fn display_online(_id: DisplayId) -> bool {
+    true
+}
+
 pub fn stream_size(d: &Display, scale: f32) -> (u32, u32) {
     let (w, h) = (d.width as f32 * scale, d.height as f32 * scale);
     let (long, short) = (w.max(h), w.min(h));
@@ -159,6 +165,11 @@ impl Capture {
         }
     }
 
+    /// The capture thread ended by itself and must be started again.
+    pub fn stopped(&self) -> bool {
+        self.thread.as_ref().is_none_or(|t| t.is_finished())
+    }
+
     fn stop_now(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(t) = self.thread.take() {
@@ -195,13 +206,18 @@ struct Grabber {
     src_h: usize,
     /// Pointer position on the output (pixels) and visibility.
     pointer: Option<(i32, i32)>,
-    /// Duplication just (re)opened: take the next image even if it reports no new present.
+    /// Duplication just (re)opened: no image with a real present arrived yet.
     fresh: bool,
+    /// `desk` holds a real picture.
+    have: bool,
+    opened: Instant,
+    /// Reopened because only pointer updates came (still screen).
+    retries: u32,
 }
 
 impl Grabber {
     fn new(display: DisplayId, width: usize, height: usize, show_cursor: bool) -> Self {
-        Self { display, width, height, show_cursor, d: None, desk: Vec::new(), src_w: 0, src_h: 0, pointer: None, fresh: true }
+        Self { display, width, height, show_cursor, d: None, desk: Vec::new(), src_w: 0, src_h: 0, pointer: None, fresh: true, have: false, opened: Instant::now(), retries: 0 }
     }
 
     /// Create the D3D11 device on the adapter that owns the display, and duplicate it.
@@ -232,12 +248,15 @@ impl Grabber {
         let dup = unsafe { out1.DuplicateOutput(&device) }.context("DuplicateOutput")?;
         self.d = Some(Dup { device, ctx, dup, staging: None });
         self.fresh = true;
+        self.opened = Instant::now();
         Ok(())
     }
 
     fn run(&mut self, stop: &AtomicBool, fps: u32, on_frame: &dyn Fn(Frame)) {
         let interval = Duration::from_secs_f64(1.0 / fps as f64);
-        let mut last_emit = Instant::now() - interval;
+        // When the next picture may go out. Advances by whole intervals, so the time spent on
+        // converting and encoding one does not lower the frame rate.
+        let mut due = Instant::now();
         let mut dirty = false;
         let mut logged = false;
         while !stop.load(Ordering::SeqCst) {
@@ -254,8 +273,8 @@ impl Grabber {
             }
             // Wait for a new frame, but not past the moment a pending one is due (nothing is due
             // before the first image arrived: no busy loop then).
-            let pending = dirty && !self.desk.is_empty();
-            let timeout = if pending { interval.saturating_sub(last_emit.elapsed()) } else { Duration::from_millis(100) };
+            let pending = dirty && self.have;
+            let timeout = if pending { due.saturating_duration_since(Instant::now()) } else { Duration::from_millis(100) };
             match self.acquire(timeout.as_millis() as u32) {
                 Ok(changed) => dirty |= changed,
                 Err(e) => {
@@ -268,7 +287,14 @@ impl Grabber {
                     continue;
                 }
             }
-            if dirty && last_emit.elapsed() >= interval && !self.desk.is_empty() {
+            // Only the pointer moved since opening: that image is often still black. Opening
+            // again makes Windows hand out the desktop, also when nothing on it changes.
+            if self.fresh && self.retries < 3 && self.opened.elapsed() > Duration::from_millis(300) {
+                self.retries += 1;
+                self.d = None;
+                continue;
+            }
+            if dirty && self.have && Instant::now() >= due {
                 let mut pic = I420::new(self.width, self.height);
                 bgra_to_i420(&self.desk, self.src_w, self.src_h, self.src_w * 4, &mut pic);
                 if let Some((x, y)) = self.pointer.filter(|_| self.show_cursor) {
@@ -277,7 +303,12 @@ impl Grabber {
                     draw_arrow(&mut pic, (x as f32 * sx) as i32, (y as f32 * sy) as i32, sx.max(sy));
                 }
                 on_frame(Arc::new(pic));
-                last_emit = Instant::now();
+                // Fell behind: start again from now instead of catching up in a burst.
+                let now = Instant::now();
+                due += interval;
+                if due < now {
+                    due = now;
+                }
                 dirty = false;
             }
         }
@@ -297,13 +328,18 @@ impl Grabber {
         }
         let mut changed = false;
         let r = (|| -> Result<()> {
-            // LastPresentTime == 0: only the pointer moved, the desktop image is unchanged. The
-            // resource still holds the current image, so take it anyway right after (re)opening.
-            if info.LastPresentTime != 0 || self.fresh || self.desk.is_empty() {
+            // LastPresentTime == 0: only the pointer moved. Right after opening the image that
+            // comes with it can be black (seen on Windows 11), so it only counts if it is not.
+            let real = info.LastPresentTime != 0;
+            if real || self.fresh {
                 let tex: ID3D11Texture2D = res.as_ref().context("no desktop resource")?.cast()?;
                 Self::copy_out(d, &tex, &mut self.desk, &mut self.src_w, &mut self.src_h)?;
-                self.fresh = false;
-                changed = true;
+                if real || self.retries >= 3 || self.desk.iter().step_by(997).any(|&b| b != 0 && b != 255) {
+                    self.fresh = false;
+                    self.retries = 0;
+                    self.have = true;
+                    changed = true;
+                }
             }
             if self.show_cursor && info.LastMouseUpdateTime != 0 {
                 let p = &info.PointerPosition;

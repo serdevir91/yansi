@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.pm.ActivityInfo
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -59,7 +60,16 @@ class StreamActivity : Activity() {
     private lateinit var keysBar: HorizontalScrollView
     private lateinit var statsView: TextView
     private lateinit var modeButton: TextView
+    private lateinit var keyboardButton: TextView
+    private lateinit var fitButton: TextView
+    private lateinit var rotateButton: TextView
     private var keyboardShown = false
+    /** The other side is an Android phone or tablet. */
+    private var phone = false
+    private val phoneOnly = ArrayList<View>()
+    private val computerOnly = ArrayList<View>()
+    private var picW = 0
+    private var picH = 0
     private lateinit var connecting: LinearLayout
     private var ticks = 0
     private var relayWarned = false
@@ -79,7 +89,10 @@ class StreamActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         store = Store(this)
+        // Android 16 no longer calls onBackPressed.
+        if (Build.VERSION.SDK_INT >= 33) onBackInvokedDispatcher.registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT) { back() }
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        applyOrientation()
         val addr = intent.getStringExtra("addr") ?: return finish()
         val key = intent.getStringExtra("key") ?: return finish()
         val dev = intent.getStringExtra("deviceId") ?: return finish()
@@ -119,7 +132,9 @@ class StreamActivity : Activity() {
         root.setOnApplyWindowInsetsListener { v, insets ->
             if (Build.VERSION.SDK_INT >= 30) {
                 val ime = insets.getInsets(WindowInsets.Type.ime()).bottom
-                v.setPadding(0, 0, 0, ime)
+                // Keep the toolbar and picture clear of the camera cutout (portrait top, landscape side).
+                val cut = insets.getInsets(WindowInsets.Type.displayCutout())
+                v.setPadding(cut.left, cut.top, cut.right, maxOf(ime, cut.bottom))
                 // Only follow the keyboard when it closes by itself (back gesture); a hardware
                 // keyboard keeps the IME hidden, so the keys bar stays until "Hide".
                 if (ime > 0) { keyboardShown = true; keysBar.visibility = View.VISIBLE; imeSeen = true }
@@ -140,7 +155,7 @@ class StreamActivity : Activity() {
                 if (h == 0L) {
                     Toast.makeText(this, "Could not connect: " + Native.lastError(), Toast.LENGTH_LONG).show()
                     finish()
-                } else if (isFinishing) {
+                } else if (ended || isFinishing) {
                     Native.close(h)
                 } else {
                     handle = h
@@ -160,8 +175,33 @@ class StreamActivity : Activity() {
 
     private fun maybeStart() {
         if (handle == 0L || !surfaceReady || decoder != null) return
-        decoder = Decoder(handle, video.surface.holder.surface) { ui.post { disconnect("Connection to $hostName was lost.") } }.also { it.start() }
+        decoder = Decoder(handle, video.surface.holder.surface, { w, h -> ui.post { pictureSize(w, h) } }) { ui.post { disconnect("Connection to $hostName was lost.") } }.also { it.start() }
         Native.requestKeyframe(handle)
+    }
+
+    /** Size of the decoded picture; it changes when a shared phone is turned. */
+    private fun pictureSize(w: Int, h: Int) {
+        if (handle == 0L || (w == picW && h == picH)) return
+        val turned = picW > 0 && (w > h) != (picW > picH)
+        picW = w; picH = h
+        if (turned) video.resetZoom()
+        video.setHostSize(w, h)
+        followPicture()
+    }
+
+    /** A shared phone decides the orientation: portrait picture, portrait screen. */
+    private fun followPicture() {
+        if (!phone || picW == 0) return
+        requestedOrientation = if (picH > picW) ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+    }
+
+    private fun setPhone() {
+        if (phone) return
+        phone = true
+        phoneOnly.forEach { it.visibility = View.VISIBLE }
+        keyboardButton.text = "Keyboard"
+        computerOnly.forEach { it.visibility = View.GONE }
+        followPicture()
     }
 
     private fun stopDecoder() {
@@ -169,8 +209,12 @@ class StreamActivity : Activity() {
         decoder = null
     }
 
+    private var ended = false
+
+    /** Also runs when Android finishes the activity itself: the session must close either way. */
     private fun disconnect(msg: String? = null) {
-        if (isFinishing) return
+        if (ended) return
+        ended = true
         ui.removeCallbacksAndMessages(null)
         val h = handle
         handle = 0
@@ -182,7 +226,7 @@ class StreamActivity : Activity() {
 
     override fun onStop() {
         super.onStop()
-        // Leaving the app ends the session (the Mac stops streaming).
+        // Leaving the app ends the session (the other device stops streaming).
         if (!isChangingConfigurations) disconnect()
     }
 
@@ -192,7 +236,10 @@ class StreamActivity : Activity() {
     }
 
     @Deprecated("Deprecated in Java")
-    override fun onBackPressed() {
+    @android.annotation.SuppressLint("GestureBackNavigation") // API 33+ uses OnBackInvokedCallback
+    override fun onBackPressed() = back()
+
+    private fun back() {
         if (keyboardShown) { hideKeyboard(); return }
         if (toolbar.visibility != View.VISIBLE) { showToolbar(); return }
         disconnect()
@@ -212,7 +259,7 @@ class StreamActivity : Activity() {
         }
     }
 
-    // ---- periodic: clipboard from the Mac, stats ----
+    // ---- periodic: clipboard from the other device, stats ----
     private var lastRx = 0L
     private var lastFrames = 0L
     private var lastDec = 0L
@@ -225,7 +272,7 @@ class StreamActivity : Activity() {
                     if (t != lastClip) {
                         lastClip = t
                         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        cm.setPrimaryClip(ClipData.newPlainText("Mac", t))
+                        cm.setPrimaryClip(ClipData.newPlainText("Yansi", t))
                     }
                 }
             }
@@ -233,11 +280,12 @@ class StreamActivity : Activity() {
             if (ticks % 2 == 0) {
                 val s = JSONObject(Native.stats(h))
                 pathLabel = s.optString("pathLabel")
+                if (s.optBoolean("android")) setPhone()
                 if (s.optInt("path") == 2 && !relayWarned) {
                     relayWarned = true
                     toast("Slow relay connection: a direct connection was not possible")
                 }
-                // Remember the Mac's remote id so it can be reached from anywhere later.
+                // Remember the host's remote id so it can be reached from anywhere later.
                 val rid = s.optString("remoteId")
                 if (rid.isNotEmpty()) {
                     val hosts = store.hosts()
@@ -254,7 +302,7 @@ class StreamActivity : Activity() {
                 val decMs = if (n > 0) (dec - lastDec) / 1000.0 / n else 0.0
                 statsView.text = String.format(
                     "%dx%d  %d fps  %.1f Mbit/s  ping %.1f ms  decode %.1f ms  lost %d  %s",
-                    Native.width(h), Native.height(h), n * 2, (rx - lastRx) * 8 / 0.5 / 1e6,
+                    if (picW > 0) picW else Native.width(h), if (picH > 0) picH else Native.height(h), n * 2, (rx - lastRx) * 8 / 0.5 / 1e6,
                     s.optLong("rttUs") / 1000.0, decMs, s.optLong("lost"), s.optString("pathLabel"))
                 lastRx = rx; lastFrames = frames; lastDec = dec
             }
@@ -294,11 +342,15 @@ class StreamActivity : Activity() {
             background = GradientDrawable().apply { cornerRadius = dp(28f); setColor(0xEE16181E.toInt()); setStroke(dp(1f).toInt(), 0x22FFFFFF) }
             elevation = dp(6f)
         }
-        // Keyboard = the computer's own on-screen keyboard (Mac Accessibility Keyboard,
-        // Windows osk.exe); Type = the phone keyboard.
-        toolbar.addView(pill("Keyboard", 0xFF4C8DFF.toInt()) { toggleHostKeyboard() })
-        toolbar.addView(pill("Type") { toggleKeyboard() })
-        toolbar.addView(pill("Copy") { combo(Keys.CMD, 0x08); toast("Copied on the computer") })
+        fun nav(label: String, code: Int) = pill(label) { tapKey(code) }.also { it.visibility = View.GONE; phoneOnly.add(it); toolbar.addView(it) }
+        nav("◀ Back", Keys.PHONE_BACK); nav("● Home", Keys.PHONE_HOME); nav("■ Recents", Keys.PHONE_RECENTS)
+        // Phone ⌨ = the phone's own keyboard; Computer ⌨ = the computer's on-screen keyboard
+        // (Mac Accessibility Keyboard, Windows osk.exe).
+        keyboardButton = pill("Phone ⌨", 0xFF4C8DFF.toInt()) { toggleKeyboard() }
+        toolbar.addView(keyboardButton)
+        fun computer(v: View) { computerOnly.add(v); toolbar.addView(v) }
+        computer(pill("Computer ⌨") { toggleHostKeyboard() })
+        computer(pill("Copy") { combo(Keys.CMD, 0x08); toast("Copied on the computer") })
         toolbar.addView(pill("Paste") { pushPhoneClipboard(); ui.postDelayed({ combo(Keys.CMD, 0x09) }, 150) })
         modeButton = pill(if (store.trackpad) "Trackpad" else "Touch") {
             store.trackpad = !store.trackpad
@@ -307,7 +359,15 @@ class StreamActivity : Activity() {
             toast(if (store.trackpad) "Trackpad: move the cursor like a laptop touchpad" else "Touch: tap where you want to click")
         }
         toolbar.addView(modeButton)
-        toolbar.addView(pill("Fit") { video.resetZoom() })
+        fitButton = pill("Fill") { if (video.zoom > 1.01f) video.resetZoom() else video.fill() }
+        toolbar.addView(fitButton)
+        rotateButton = pill(rotationLabel()) {
+            store.orientation = when (store.orientation) { "landscape" -> "portrait"; "portrait" -> "auto"; else -> "landscape" }
+            rotateButton.text = rotationLabel()
+            applyOrientation()
+            toast(Gestures.label(Gestures.ROTATIONS, store.orientation))
+        }
+        computer(rotateButton)
         toolbar.addView(pill("Stats") { showStats = !showStats; statsView.visibility = if (showStats) View.VISIBLE else View.GONE })
         toolbar.addView(pill("Disconnect", 0x66FF5C5C) { disconnect() })
         val scroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(toolbar) }
@@ -336,6 +396,16 @@ class StreamActivity : Activity() {
         handleBar.visibility = View.GONE
         ui.removeCallbacks(hideToolbar)
         ui.postDelayed(hideToolbar, 4000)
+    }
+
+    private fun rotationLabel() = when (store.orientation) { "portrait" -> "Portrait"; "auto" -> "Auto rotate"; else -> "Landscape" }
+
+    private fun applyOrientation() {
+        requestedOrientation = when (store.orientation) {
+            "portrait" -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+            "auto" -> ActivityInfo.SCREEN_ORIENTATION_FULL_USER
+            else -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        }
     }
 
     private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
@@ -430,11 +500,17 @@ class StreamActivity : Activity() {
         keyboardShown = false; keysBar.visibility = View.GONE
     }
 
-    // Hardware keyboard (Bluetooth / USB): physical keys, Mac layout decides the characters.
+    // Hardware keyboard (Bluetooth / USB): physical keys, the computer's layout
+    // decides the characters. A shared phone has no such layout: it gets the typed text.
     override fun dispatchKeyEvent(e: KeyEvent): Boolean {
         val h = handle
         val dev = e.device
         if (h != 0L && dev != null && !dev.isVirtual && e.keyCode != KeyEvent.KEYCODE_BACK) {
+            val ch = e.unicodeChar
+            if (phone && ch >= 0x20 && !e.isCtrlPressed && !e.isMetaPressed) {
+                if (e.action == KeyEvent.ACTION_DOWN) Native.text(h, String(Character.toChars(ch)))
+                return true
+            }
             val mac = Keys.mac(e.keyCode)
             if (mac != null) {
                 if (e.action == KeyEvent.ACTION_DOWN && e.repeatCount == 0) Native.key(h, mac, true)
@@ -461,6 +537,19 @@ class StreamActivity : Activity() {
         fun setHostSize(w: Int, h: Int) { hw = w.coerceAtLeast(1); hh = h.coerceAtLeast(1); requestLayout() }
         fun resetZoom() { zoom = 1f; panX = 0f; panY = 0f; requestLayout() }
 
+        /** Zoom so the picture fills the screen (useful in portrait), centred; pan with two fingers. */
+        fun fill() {
+            val bs = baseScale()
+            if (bs <= 0f) return
+            zoom = maxOf(width / (hw * bs), height / (hh * bs)).coerceIn(1f, 4f)
+            panX = (width - hw * bs * zoom) / 2f - baseLeft()
+            panY = (height - hh * bs * zoom) / 2f - baseTop()
+            clampPan(); requestLayout()
+        }
+
+        // Rotation or the keyboard changes the size: keep the picture on screen.
+        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) { clampPan() }
+
         fun zoomBy(f: Float, fx: Float, fy: Float) {
             val nz = (zoom * f).coerceIn(1f, 4f)
             val k = nz / zoom
@@ -486,6 +575,7 @@ class StreamActivity : Activity() {
         }
 
         override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+            if (::fitButton.isInitialized) fitButton.text = if (zoom > 1.01f) "Fit" else "Fill"
             val s = baseScale() * zoom
             val w = hw * s
             val h = hh * s
@@ -497,7 +587,7 @@ class StreamActivity : Activity() {
         }
     }
 
-    // ---- cursor overlay (trackpad mode: the Mac does not draw its cursor into the video) ----
+    // ---- cursor overlay (trackpad mode: the host does not draw its cursor into the video) ----
     inner class CursorOverlay(ctx: Context) : View(ctx) {
         private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
         private val edge = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.BLACK; style = Paint.Style.STROKE; strokeWidth = 3f }
@@ -584,7 +674,13 @@ class StreamActivity : Activity() {
 
         // Hold still for a moment: haptic tick; lift now = right click, move now = drag.
         private val longPress = Runnable {
-            if (!dragging && !multi && store.gesture("long_press") != "off") {
+            if (phone) {
+                // A phone knows long presses itself: put the finger down and keep it there.
+                if (!dragging && !multi && handle != 0L) {
+                    Native.mouseButton(handle, Native.BTN_LEFT, true); dragging = true
+                    performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                }
+            } else if (!dragging && !multi && store.gesture("long_press") != "off") {
                 longArmed = true
                 performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                 if (!store.trackpad) cursor.ring(downX, downY, true)
@@ -632,6 +728,10 @@ class StreamActivity : Activity() {
             if (h == 0L) return
             fun shortcut(mod: Int, code: Int) = combo(mod, code)
             fun press(code: Int) { Native.key(h, code, true); Native.key(h, code, false) }
+            if (phone) {
+                val sys = when (key) { "three_up" -> Keys.PHONE_HOME; "three_left", "three_right" -> Keys.PHONE_RECENTS; else -> 0 }
+                if (sys != 0) { press(sys); return }
+            }
             when (store.gesture(key)) {
                 "left_click" -> click(Native.BTN_LEFT)
                 "double_click" -> { click(Native.BTN_LEFT); click(Native.BTN_LEFT) }
@@ -850,22 +950,32 @@ class StreamActivity : Activity() {
         override fun onCheckIsTextEditor() = true
 
         override fun onCreateInputConnection(out: EditorInfo): InputConnection {
-            out.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            // Normal: the phone's usual keyboard (suggestions, swipe, voice typing, emoji).
+            // Plain: password-like field, the keyboard learns nothing. Multi-line so Enter is a key.
+            out.inputType = if (store.phoneKeyboard == "plain")
+                InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            else InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_AUTO_CORRECT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
             out.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN or EditorInfo.IME_ACTION_NONE
             return MacInput(this)
         }
     }
 
-    /** Turns IME edits into keystrokes on the Mac. The local editor stays empty. */
+    /** Turns IME edits into keystrokes on the other device. The local editor stays empty. */
     inner class MacInput(v: View) : BaseInputConnection(v, false) {
         private var composing = ""
 
         private fun backspace(n: Int) { repeat(n) { tapKey(Keys.DELETE) } }
 
+        /** Backspaces for the part of the composing word that is gone (one per code point, so emoji count once). */
+        private fun eraseTail(common: String) {
+            val gone = composing.substring(common.length)
+            backspace(gone.codePointCount(0, gone.length))
+        }
+
         override fun commitText(text: CharSequence, newCursorPosition: Int): Boolean {
             val t = text.toString()
             val common = t.commonPrefixWith(composing)
-            backspace(composing.length - common.length)
+            eraseTail(common)
             typeText(t.substring(common.length))
             composing = ""
             return true
@@ -874,7 +984,7 @@ class StreamActivity : Activity() {
         override fun setComposingText(text: CharSequence, newCursorPosition: Int): Boolean {
             val t = text.toString()
             val common = t.commonPrefixWith(composing)
-            backspace(composing.length - common.length)
+            eraseTail(common)
             typeText(t.substring(common.length))
             composing = t
             return true
@@ -891,7 +1001,10 @@ class StreamActivity : Activity() {
         override fun sendKeyEvent(e: KeyEvent): Boolean {
             if (e.action != KeyEvent.ACTION_DOWN) return true
             when (e.keyCode) {
-                KeyEvent.KEYCODE_DEL -> { if (composing.isNotEmpty()) composing = composing.dropLast(1); tapKey(Keys.DELETE) }
+                KeyEvent.KEYCODE_DEL -> {
+                    if (composing.isNotEmpty()) composing = composing.substring(0, composing.offsetByCodePoints(composing.length, -1))
+                    tapKey(Keys.DELETE)
+                }
                 KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> tapKey(Keys.RETURN)
                 else -> {
                     val mac = Keys.mac(e.keyCode)

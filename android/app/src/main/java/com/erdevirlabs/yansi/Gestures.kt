@@ -56,6 +56,13 @@ object Gestures {
         "off" to "Do nothing",
     )
 
+    /** Stream screen rotation (Store.orientation). */
+    val ROTATIONS = listOf(
+        "landscape" to "Landscape",
+        "portrait" to "Portrait",
+        "auto" to "Auto rotate (follows the phone)",
+    )
+
     fun default(key: String) = SLOTS.firstOrNull { it.key == key }?.default ?: "off"
 
     fun label(options: List<Pair<String, String>>, id: String) = options.firstOrNull { it.first == id }?.second ?: options.first().second

@@ -1,12 +1,18 @@
 # Yansi
 
-Low-latency remote desktop for your own Mac, at home or from anywhere, written in Rust.
-The Mac streams its screen as hardware-encoded H.264. You control it from a Windows PC
-(or another Mac) with mouse and keyboard, or from an Android phone or tablet by touch. It works
-like Parsec, but there is no account and no server to run: on your network the client connects
-straight to your Mac, and over the internet it punches a direct peer-to-peer path.
+Low-latency remote desktop for your own devices, at home or from anywhere, written in Rust.
+Any device can show its screen to any other: Mac, Windows PC, Android phone or tablet. Scan a QR
+code once and the two devices know each other. There is no account and no server to run: on your
+network the devices connect straight to each other, and over the internet Yansi punches a direct
+peer-to-peer path.
 
-> **Status: v1.0.** Video, input, clipboard sync, pairing with a 6-digit code, remote access
+| Shares its screen | Watch and control from Mac / Windows | Watch and control from Android |
+|---|---|---|
+| Mac | yes | yes |
+| Windows PC (experimental) | yes | yes |
+| Android phone or tablet | yes | yes |
+
+> **Status: v1.1.** Video, input, clipboard sync, pairing with a 6-digit code, remote access
 > over the internet, a settings window on every side and an Android app work. Audio and
 > hardware decoding on Windows are not done yet (see [Roadmap](#roadmap)). v1.0 changed the
 > protocol: update the Mac and every client together (0.3 clients cannot connect to a 1.0 Mac).
@@ -22,7 +28,8 @@ straight to your Mac, and over the internet it punches a direct peer-to-peer pat
 - **Works away from home.** Pair once, then connect from any network: another Wi-Fi, mobile
   data, the office. No port forwarding, no VPN and no server of your own. See
   [Remote access](#remote-access).
-- **Easy, safe pairing.** The Mac shows a 6-digit code, you type it on the other computer.
+- **Pair with a QR code.** The device that shares its screen shows a QR code. Scan it in the Yansi
+  app on the phone; one scan can pair both directions. Without a camera, type the 6-digit code.
   The code is checked with SPAKE2 (a password-authenticated key exchange), so it is never sent
   and cannot be guessed offline. Each paired device gets its own 256-bit key, and you can
   remove a device at any time. All traffic, video and input alike, is encrypted with
@@ -47,6 +54,8 @@ straight to your Mac, and over the internet it punches a direct peer-to-peer pat
   Keyboard, or the Windows On-Screen Keyboard) on the stream; **Type** opens the phone keyboard
   with a row of Esc, Tab, Ctrl, ⌥, ⌘, ⇧, arrows and F1 to F12. Copy and Paste buttons move text between the phone and the Mac. Video uses
   the phone's hardware decoder.
+- **Your phone's screen on a computer.** Tap *Share* in the Android app to show the phone on a Mac,
+  a PC or another phone. See [Share an Android screen](#share-an-android-screen).
 - **Light on the Mac.** It uses the hardware encoder, keeps the display awake only while a
   client is connected, and sends a sharper refinement frame when the screen stops changing.
 
@@ -67,13 +76,18 @@ straight to your Mac, and over the internet it punches a direct peer-to-peer pat
 
 ## Security model
 
-Read this before you install. The host lets a remote machine **see your screen and control
-your Mac**.
+Read this before you install. A device that shares its screen lets a paired device **see the
+screen and control it**.
 
-- **Pairing.** A device is accepted only after someone at the Mac clicks *Pair New Device*
-  and types the code shown there on the other computer. The code is valid for 2 minutes and
-  pairing stops after 3 wrong codes. SPAKE2 means a listener on the network learns nothing
+- **Pairing.** A device is accepted only after someone at the sharing device opens pairing
+  (*Pair New Device*, or *Show pairing code* on a phone) and the other side enters the 6-digit
+  code or scans the QR code. The QR code and the `yansi://pair` link contain that code, so show
+  them only to your own devices. The code is valid for 2 minutes and pairing stops after 3 wrong
+  codes. SPAKE2 means a listener on the network learns nothing
   about the code, and a wrong guess costs a full new attempt.
+- **Both ways with one scan.** When you pair from a phone, a check box also lets the other device
+  open the phone's screen. Clear it if you don't want that. A phone is reachable only while you
+  share its screen, and Android asks you every time you start. Locking the phone ends it.
 - **Per-device keys.** Pairing gives the device its own random 256-bit key. The Mac keeps the
   list in `~/Library/Application Support/Yansi/devices.json` (mode `0600`); the client keeps
   its keys in `client.json` (`%APPDATA%\Yansi\` on Windows). Removing a device in the Mac's
@@ -94,7 +108,8 @@ your Mac**.
 
 ## Requirements
 
-- **Host:** a Mac with Apple Silicon, macOS 13 or newer, or (experimental) a Windows 10/11 x64 PC.
+- **Host:** a Mac with Apple Silicon, macOS 13 or newer, (experimental) a Windows 10/11 x64 PC,
+  or Android 8.0 or newer.
 - **Client:** Windows 10/11 x64 with a DirectX 12 or Vulkan capable GPU, a Mac with
   Apple Silicon, or Android 8.0 or newer (arm64 or x86_64).
 - At home: both devices on the same network. Discovery uses a UDP broadcast on port 9300.
@@ -168,7 +183,7 @@ Not yet tested on many PCs: please open an issue with `host.log` if something fa
    Type the 6-digit code it shows. The client connects right away.
 
 Next time, just click **Connect**. If the Mac is not found automatically (another subnet, a
-VPN), enter its address under **Add a Mac by address**.
+VPN), enter its address under **Add a device**.
 
 ### macOS client
 
@@ -194,6 +209,19 @@ signed with different keys, so uninstall one before installing the other.
    > Keyboard through the Accessibility permission Yansi Host already has; a host older than
    1.0.4 ignores the button. A Bluetooth or USB keyboard and mouse work too.
 
+### Share an Android screen
+
+1. In the Yansi app, tap **Share** under *This phone's screen*. Android asks every time whether
+   the screen may be captured; choose the entire screen.
+2. Tap **Show pairing code**. Scan the QR code with Yansi on another phone, or type the address
+   and the 6-digit code in Yansi on a computer.
+3. To let the other device tap and type too, tap **Turn on** next to *Remote control* and enable
+   Yansi in Android's accessibility settings. If Android says the setting is restricted, open the
+   phone's Settings > Apps > Yansi > menu > *Allow restricted settings* first.
+
+Limits: one viewer at a time, no sound, and protected content (banking apps, DRM video) stays
+black. The Google Play build can only show the screen, without remote control.
+
 ## Remote access
 
 Remote access is on by default. It uses [iroh](https://iroh.computer), an open-source
@@ -202,7 +230,7 @@ peer-to-peer QUIC library:
 1. The Mac gets a **Remote ID** (shown in the host window under *Remote access*, with a Copy
    button). The ID is a public key; it is not a secret, and it is useless without pairing.
 2. Pair a device once at home. The client stores the Mac's Remote ID automatically. You can also
-   pair from far away: type the Remote ID under *Add a Mac* and the pairing code from the Mac.
+   pair from far away: type the Remote ID under *Add a device* and the pairing code from the Mac.
 3. Away from home, click **Connect** as usual. The client tries the local network first and then
    the internet. The stream window and the stats show the path: *local network*,
    *internet, direct* or *internet, relay*.

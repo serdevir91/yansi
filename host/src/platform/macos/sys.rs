@@ -108,3 +108,8 @@ const SO_RCVBUF: i32 = 0x1002;
 unsafe extern "C" {
     fn setsockopt(fd: i32, level: i32, name: i32, value: *const std::ffi::c_void, len: u32) -> i32;
 }
+
+/// Viewer and host share ~/Library/Application Support/Yansi.
+pub fn save_offer(offer: &proto::link::PairLink) -> bool {
+    crate::platform::inbox::save(data_dir(), offer)
+}

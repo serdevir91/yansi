@@ -17,8 +17,8 @@ android {
         applicationId = "com.erdevirlabs.yansi"
         minSdk = 26
         targetSdk = 36
-        versionCode = 10
-        versionName = "1.0.6"
+        versionCode = 11
+        versionName = "1.1.0"
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64") }
     }
 
@@ -61,6 +61,8 @@ android {
 }
 
 dependencies {
+    // Reads pairing QR codes (plain Java, Apache 2.0).
+    implementation("com.google.zxing:core:3.5.3")
     "playImplementation"("com.google.android.play:app-update:2.1.0")
     "playImplementation"("com.google.android.play:review:2.0.2")
     "playImplementation"("com.android.billingclient:billing:8.0.0")

@@ -69,15 +69,29 @@ struct HostApp {
 }
 
 fn lan_ips() -> Vec<String> {
-    if_addrs::get_if_addrs()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|i| !i.is_loopback())
-        .filter_map(|i| match i.ip() {
-            std::net::IpAddr::V4(v4) if !v4.is_link_local() => Some(v4.to_string()),
-            _ => None,
-        })
-        .collect()
+    crate::state::lan_ips().iter().map(|ip| ip.to_string()).collect()
+}
+
+/// QR code painted as a white tile (`text` = a pairing link). `side` in points.
+fn qr(ui: &mut egui::Ui, text: &str, side: f32) {
+    let Ok(code) = qrcodegen::QrCode::encode_text(text, qrcodegen::QrCodeEcc::Low) else { return };
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(side), egui::Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(10), Color32::WHITE);
+    // 3 modules of quiet zone; snap modules to whole pixels so they stay sharp.
+    let n = code.size();
+    let px = ui.ctx().pixels_per_point();
+    let m = ((side * px) / (n + 6) as f32).floor() / px;
+    let origin = rect.center() - Vec2::splat(m * n as f32 / 2.0);
+    let origin = egui::pos2((origin.x * px).round() / px, (origin.y * px).round() / px);
+    for y in 0..n {
+        for x in 0..n {
+            if code.get_module(x, y) {
+                let at = origin + Vec2::new(x as f32 * m, y as f32 * m);
+                p.rect_filled(egui::Rect::from_min_size(at, Vec2::splat(m)), CornerRadius::ZERO, Color32::BLACK);
+            }
+        }
+    }
 }
 
 /// 44x44 image: a small monitor with a stand (macOS: template, tinted by the system).
@@ -506,7 +520,10 @@ impl HostApp {
             });
         });
         let port = self.state.settings.lock().unwrap().port;
-        let addr = if self.ips.is_empty() {
+        let bound = &self.started_with.bind;
+        let addr = if bound != "0.0.0.0" {
+            format!("{bound}:{port}")
+        } else if self.ips.is_empty() {
             "no network".to_string()
         } else {
             self.ips.iter().map(|ip| format!("{ip}:{port}")).collect::<Vec<_>>().join("   ")
@@ -540,9 +557,14 @@ impl HostApp {
         let chip = if waiting { Some(("Waiting for code", ACCENT_HI)) } else { None };
         card(ui, "Pair a device", chip, |ui| match (active, remaining) {
             (Some(code), Some(rem)) => {
-                ui.label(format!("On the other computer, open Yansi, choose this {MACHINE} and type:"));
+                ui.label("Phone or tablet: open Yansi, tap Scan QR code and point it here.");
                 ui.add_space(6.0);
+                let link = self.state.pair_link().map(|l| l.encode()).unwrap_or_default();
                 ui.vertical_centered(|ui| {
+                    qr(ui, &link, 232.0);
+                    ui.add_space(8.0);
+                    ui.label(format!("Or open Yansi on the other device, choose this {MACHINE} and type:"));
+                    ui.add_space(2.0);
                     egui::Frame::new()
                         .fill(FIELD)
                         .stroke(Stroke::new(1.0, ACCENT.gamma_multiply(0.5)))
@@ -550,14 +572,21 @@ impl HostApp {
                         .inner_margin(egui::Margin::symmetric(28, 8))
                         .show(ui, |ui| {
                             let spaced = format!("{}  {}", &code[..3], &code[3..]);
-                            ui.label(RichText::new(spaced).size(52.0).monospace().strong().color(TEXT));
+                            ui.label(RichText::new(spaced).size(40.0).monospace().strong().color(TEXT));
                         });
                     ui.add_space(4.0);
                     let s = rem.as_secs();
                     ui.label(RichText::new(format!("Code expires in {}:{:02}", s / 60, s % 60)).color(DIM));
-                    if ui.button("Cancel").clicked() {
-                        self.state.cancel_pairing();
-                    }
+                    ui.horizontal(|ui| {
+                        // Centre the two buttons by hand (a horizontal row starts at the left).
+                        ui.add_space(((ui.available_width() - 230.0) / 2.0).max(0.0));
+                        if ui.button("Copy pairing link").on_hover_text("Paste it into Yansi on another computer.").clicked() {
+                            ui.ctx().copy_text(link.clone());
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.state.cancel_pairing();
+                        }
+                    });
                 });
             }
             _ => {
@@ -655,7 +684,7 @@ impl HostApp {
                         });
                     ui.label(note(
                         "Devices paired on this network pick the ID up on their next connection. \
-                         It can also be typed into Add a Mac by address.",
+                         It can also be typed into Yansi on the other device.",
                     ));
                 }
                 if let Some(relay) = &r.relay {

@@ -7,6 +7,7 @@
 
 pub mod crypto;
 pub mod fec;
+pub mod link;
 pub mod msg;
 pub mod pair;
 

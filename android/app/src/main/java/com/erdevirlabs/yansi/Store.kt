@@ -38,6 +38,14 @@ class Store(ctx: Context) {
         get() = p.getBoolean("auto_update", true)
         set(v) = p.edit().putBoolean("auto_update", v).apply()
 
+    /** Phone keyboard: "normal" (suggestions, swipe, voice typing) or "plain" (nothing learned, like a password field). */
+    var phoneKeyboard: String
+        get() = p.getString("phone_kb", "normal") ?: "normal"
+        set(v) = p.edit().putString("phone_kb", v).apply()
+    /** Stream screen rotation: "landscape", "portrait" or "auto" (follows the phone, honours rotation lock). */
+    var orientation: String
+        get() = p.getString("orientation", "landscape") ?: "landscape"
+        set(v) = p.edit().putString("orientation", v).apply()
     /** Action id for a touch gesture slot (see [Gestures.SLOTS]). */
     fun gesture(key: String): String = p.getString("g_$key", Gestures.default(key)) ?: Gestures.default(key)
     fun setGesture(key: String, action: String) = p.edit().putString("g_$key", action).apply()
@@ -96,10 +104,23 @@ class Store(ctx: Context) {
         p.edit().putString("hosts", arr.toString()).apply()
     }
 
-    fun upsert(h: SavedHost) {
-        val l = hosts().filter { it.name != h.name && (h.addr.isEmpty() || it.addr != h.addr) }.toMutableList()
-        l.add(h)
+    /**
+     * Save a paired device in place of its old entry. Same remote id or address = the same device.
+     * So is the same name, unless the remote ids say these are two (two phones of one model):
+     * then the new one gets a number. Returns it as saved. Keep in step with client/src/config.rs `put`.
+     */
+    fun upsert(h: SavedHost): SavedHost {
+        val l = hosts().filterNot {
+            (h.remoteId.isNotEmpty() && it.remoteId == h.remoteId) || (h.addr.isNotEmpty() && it.addr == h.addr) ||
+                (it.name == h.name && (h.remoteId.isEmpty() || it.remoteId.isEmpty()))
+        }.toMutableList()
+        var name = h.name
+        var n = 2
+        while (l.any { it.name == name }) name = "${h.name} ${n++}"
+        val saved = h.copy(name = name)
+        l.add(saved)
         saveHosts(l)
+        return saved
     }
 }
 

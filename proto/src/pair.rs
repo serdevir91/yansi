@@ -6,6 +6,7 @@
 //! client a fresh per-device key, sealed under the SPAKE2 session key.
 
 use crate::crypto::{self, ct_eq};
+use crate::link::PairLink;
 use anyhow::{bail, Context, Result};
 use chacha20poly1305::{ChaCha20Poly1305, Key, KeyInit};
 use hkdf::Hkdf;
@@ -25,6 +26,8 @@ pub struct Paired {
     pub device_id: [u8; 16],
     pub key: [u8; 32],
     pub host_name: String,
+    /// Key of the finished exchange, for `client_offer`.
+    aead: ChaCha20Poly1305,
 }
 
 /// Normalise user input ("482 913", "482-913") to digits.
@@ -71,7 +74,7 @@ pub fn client_pair(s: &mut TcpStream, code: &str, device_name: &str) -> Result<P
     out.push(name.len() as u8);
     out.extend_from_slice(name);
     s.write_all(&out)?;
-    let host_msg = read_spake_msg(s).context("the Mac is not waiting for a pairing code (press Pair on the Mac first)")?;
+    let host_msg = read_spake_msg(s).context("the other device is not waiting for a pairing code (press Pair there first)")?;
     let k = st.finish(&host_msg).map_err(|_| anyhow::anyhow!("pairing failed"))?;
     let d = derive(&k);
     s.write_all(&d.confirm_client)?;
@@ -83,7 +86,7 @@ pub fn client_pair(s: &mut TcpStream, code: &str, device_name: &str) -> Result<P
     let mut tag = [0u8; 32];
     s.read_exact(&mut tag)?;
     if !ct_eq(&tag, &d.confirm_host) {
-        bail!("the Mac could not prove it knows the code");
+        bail!("the other device could not prove it knows the code");
     }
     let mut len = [0u8; 2];
     s.read_exact(&mut len)?;
@@ -97,12 +100,38 @@ pub fn client_pair(s: &mut TcpStream, code: &str, device_name: &str) -> Result<P
     device_id.copy_from_slice(&pt[..16]);
     let mut key = [0u8; 32];
     key.copy_from_slice(&pt[16..48]);
-    Ok(Paired { device_id, key, host_name: String::from_utf8_lossy(&pt[48..]).into_owned() })
+    Ok(Paired { device_id, key, host_name: String::from_utf8_lossy(&pt[48..]).into_owned(), aead: d.aead })
+}
+
+/// Client side, optional, right after `client_pair`: let the host open *this* device's screen
+/// too, so one scan pairs both directions. True if the host kept it; hosts up to 1.0.6 close
+/// the connection after the grant, which reads as false.
+pub fn client_offer(s: &mut TcpStream, p: &Paired, offer: &PairLink) -> bool {
+    let ct = crypto::seal(&p.aead, CH_PAIR, 1, b"offer", offer.encode().as_bytes());
+    let mut out = (ct.len() as u16).to_le_bytes().to_vec();
+    out.extend_from_slice(&ct);
+    let mut ack = [0u8; 1];
+    s.write_all(&out).is_ok() && s.read_exact(&mut ack).is_ok() && ack[0] == 1
+}
+
+/// Host side of `client_offer`. None = the client sent nothing (it just closes).
+pub fn host_offer(s: &mut TcpStream, aead: &ChaCha20Poly1305) -> Option<PairLink> {
+    let mut len = [0u8; 2];
+    s.read_exact(&mut len).ok()?;
+    let mut ct = vec![0u8; (u16::from_le_bytes(len) as usize).min(4096)];
+    s.read_exact(&mut ct).ok()?;
+    let pt = crypto::open(aead, CH_PAIR, 1, b"offer", &ct).ok()?;
+    PairLink::parse(std::str::from_utf8(&pt).ok()?).ok().filter(|l| l.grant.is_some())
+}
+
+/// Tell the client whether its offer was stored.
+pub fn host_offer_ack(s: &mut TcpStream, kept: bool) {
+    let _ = s.write_all(&[kept as u8]);
 }
 
 pub enum HostPairResult {
-    /// New device: (name, id, key).
-    Paired { name: String, device_id: [u8; 16], key: [u8; 32] },
+    /// New device: (name, id, key); `aead` reads an offer that may follow (`host_offer`).
+    Paired { name: String, device_id: [u8; 16], key: [u8; 32], aead: ChaCha20Poly1305 },
     WrongCode,
 }
 
@@ -141,7 +170,7 @@ pub fn host_pair(s: &mut TcpStream, code: &str, host_name: &str) -> Result<HostP
     out.extend_from_slice(&(ct.len() as u16).to_le_bytes());
     out.extend_from_slice(&ct);
     s.write_all(&out)?;
-    Ok(HostPairResult::Paired { name: if name.is_empty() { "Device".into() } else { name }, device_id, key })
+    Ok(HostPairResult::Paired { name: if name.is_empty() { "Device".into() } else { name }, device_id, key, aead: d.aead })
 }
 
 pub fn hex(b: &[u8]) -> String {
@@ -175,8 +204,11 @@ mod tests {
             let hello = host_handshake(&mut s).unwrap();
             assert_eq!(hello.mode, MODE_PAIR);
             match host_pair(&mut s, &hc, "Test Mac").unwrap() {
-                HostPairResult::Paired { name, key, .. } => {
+                HostPairResult::Paired { name, key, aead, .. } => {
                     assert_eq!(name, "PC");
+                    let o = host_offer(&mut s, &aead).expect("offer");
+                    assert_eq!((o.name.as_str(), o.grant), ("Phone", Some(([1; 16], [2; 32]))));
+                    host_offer_ack(&mut s, true);
                     Some(key)
                 }
                 HostPairResult::WrongCode => None,
@@ -185,6 +217,10 @@ mod tests {
         let mut c = TcpStream::connect(addr).unwrap();
         client_handshake(&mut c, MODE_PAIR, &[0; 16]).unwrap();
         let r = client_pair(&mut c, client_code, "PC");
+        if let Ok(p) = &r {
+            let l = PairLink { name: "Phone".into(), addrs: vec!["10.0.0.2:9300".into()], grant: Some(([1; 16], [2; 32])), ..Default::default() };
+            assert!(client_offer(&mut c, p, &l));
+        }
         let host_key = h.join().unwrap();
         if let (Ok(p), Some(k)) = (&r, host_key) {
             assert_eq!(p.key, k);

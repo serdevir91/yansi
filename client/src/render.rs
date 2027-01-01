@@ -178,6 +178,11 @@ impl Renderer {
         Ok(Self { window, egui, surface, device, queue, config, pipeline, layout, sampler, planes: None })
     }
 
+    /// Size of the last decoded picture.
+    pub fn picture(&self) -> Option<(u32, u32)> {
+        self.planes.as_ref().map(|p| (p.w, p.h))
+    }
+
     pub fn resize(&mut self, w: u32, h: u32) {
         if w == 0 || h == 0 {
             return;

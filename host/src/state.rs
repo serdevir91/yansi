@@ -1,6 +1,7 @@
 //! Shared host state: settings, paired devices, pairing window, live status, log.
 
 use proto::crypto::MASTER_DEVICE;
+use proto::link::PairLink;
 use proto::pair::{hex, unhex};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -70,6 +71,9 @@ pub struct Device {
     pub added: u64,
     #[serde(default)]
     pub last_seen: u64,
+    /// Which installation this is, to recognise it when it pairs again (empty = older viewer).
+    #[serde(default)]
+    pub install: String,
 }
 
 pub struct Pairing {
@@ -128,6 +132,8 @@ pub struct HostState {
     pub host_name: String,
     /// Another launch asked us to show the window.
     pub show_request: std::sync::atomic::AtomicBool,
+    /// Ends `server::run` and remote access (Android: screen sharing was switched off).
+    pub stop: std::sync::atomic::AtomicBool,
 }
 
 static STATE: OnceLock<Arc<HostState>> = OnceLock::new();
@@ -136,6 +142,20 @@ static STATE: OnceLock<Arc<HostState>> = OnceLock::new();
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn global() -> Option<Arc<HostState>> {
     STATE.get().cloned()
+}
+
+/// IPv4 addresses of this device, the most likely LAN address first.
+pub fn lan_ips() -> Vec<std::net::Ipv4Addr> {
+    let mut v: Vec<_> = if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|i| match i.ip() {
+            std::net::IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_link_local() => Some(v4),
+            _ => None,
+        })
+        .collect();
+    proto::link::sort_lan(&mut v);
+    v
 }
 
 pub fn now_secs() -> u64 {
@@ -159,6 +179,21 @@ pub fn log(msg: impl AsRef<str>) {
 }
 
 
+/// Add a paired device. When it pairs again its old entry goes. Two devices may have the same
+/// name (two phones of one model): the second one gets a number.
+fn put_device(devs: &mut Vec<Device>, mut d: Device) {
+    devs.retain(|x| {
+        if d.install.is_empty() || x.install.is_empty() { x.name != d.name } else { x.install != d.install }
+    });
+    let base = d.name.clone();
+    let mut n = 2;
+    while devs.iter().any(|x| x.name == d.name) {
+        d.name = format!("{base} {n}");
+        n += 1;
+    }
+    devs.push(d);
+}
+
 impl HostState {
     pub fn load() -> Arc<Self> {
         let dir = data_dir();
@@ -180,6 +215,7 @@ impl HostState {
             kick: Mutex::new(None),
             host_name: computer_name(),
             show_request: Default::default(),
+            stop: Default::default(),
         });
         let _ = STATE.set(st.clone());
         st
@@ -228,11 +264,11 @@ impl HostState {
         }
     }
 
-    pub fn add_device(&self, name: String, id: [u8; 16], key: [u8; 32]) {
+    /// `install` = the viewer's installation id from the pairing hello (zeros = it sent none).
+    pub fn add_device(&self, name: String, id: [u8; 16], key: [u8; 32], install: [u8; 16]) {
+        let install = if install == [0; 16] { String::new() } else { hex(&install) };
         let mut devs = self.devices.lock().unwrap();
-        // Same name again (re-pair): keep the list tidy and drop the old entry.
-        devs.retain(|d| d.name != name);
-        devs.push(Device { id: hex(&id), name, key: hex(&key), added: now_secs(), last_seen: 0 });
+        put_device(&mut devs, Device { id: hex(&id), name, key: hex(&key), added: now_secs(), last_seen: 0, install });
         let copy = devs.clone();
         drop(devs);
         self.save_devices(&copy);
@@ -264,6 +300,30 @@ impl HostState {
         log("pairing window opened (2 minutes)");
         self.notify();
         code
+    }
+
+    /// Everything a scanner needs to pair with this device now (None = pairing is closed).
+    pub fn pair_link(&self) -> Option<PairLink> {
+        let code = self.active_code()?;
+        Some(PairLink { code, ..self.own_link() })
+    }
+
+    /// How this device can be reached, without a pairing code.
+    pub fn own_link(&self) -> PairLink {
+        let set = self.settings.lock().unwrap().clone();
+        let mut ips = lan_ips();
+        if let Ok(std::net::IpAddr::V4(ip)) = set.bind.parse::<std::net::IpAddr>() {
+            if !ip.is_unspecified() {
+                ips = if ip.is_loopback() { Vec::new() } else { vec![ip] };
+            }
+        }
+        let remote_id = if set.remote_access { self.status.lock().unwrap().remote.id.clone().unwrap_or_default() } else { String::new() };
+        PairLink {
+            name: self.host_name.clone(),
+            addrs: ips.iter().map(|ip| format!("{ip}:{}", set.port)).collect(),
+            remote_id,
+            ..Default::default()
+        }
     }
 
     pub fn cancel_pairing(&self) {
@@ -298,5 +358,26 @@ impl HostState {
     pub fn set_notice(&self, s: impl Into<String>) {
         self.status.lock().unwrap().notice = Some((s.into(), Instant::now()));
         self.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_name_devices() {
+        let dev = |id: &str, install: &str| Device { id: id.into(), name: "Pixel 9".into(), key: String::new(), added: 0, last_seen: 0, install: install.into() };
+        let mut l = vec![dev("1", "aa")];
+        // Another phone of the same model.
+        put_device(&mut l, dev("2", "bb"));
+        assert_eq!(l.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["Pixel 9", "Pixel 9 2"]);
+        // The first one again: only its old entry goes.
+        put_device(&mut l, dev("3", "aa"));
+        assert_eq!(l.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), ["2", "3"]);
+        // An older viewer sends no id: same name = same device, as before.
+        let mut l = vec![dev("1", "")];
+        put_device(&mut l, dev("2", ""));
+        assert_eq!(l.len(), 1);
     }
 }

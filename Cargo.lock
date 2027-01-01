@@ -1015,7 +1015,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "client"
-version = "1.0.6"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -1036,7 +1036,7 @@ dependencies = [
 
 [[package]]
 name = "clientcore"
-version = "1.0.6"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2749,7 +2749,7 @@ dependencies = [
 
 [[package]]
 name = "host"
-version = "1.0.6"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -2764,6 +2764,7 @@ dependencies = [
  "openh264",
  "openh264-sys2",
  "proto",
+ "qrcodegen",
  "raw-window-handle",
  "screencapturekit",
  "serde",
@@ -5053,7 +5054,7 @@ checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
 
 [[package]]
 name = "proto"
-version = "1.0.6"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "chacha20poly1305",
@@ -5071,6 +5072,12 @@ name = "pxfm"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5688da11ccf90d77535f99e6ea6db13c1c8930cfd0f48a28e00127750724006d"
+
+[[package]]
+name = "qrcodegen"
+version = "1.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4339fc7a1021c9c1621d87f5e3505f2805c8c105420ba2f2a4df86814590c142"
 
 [[package]]
 name = "quick-error"
@@ -7853,12 +7860,14 @@ dependencies = [
 
 [[package]]
 name = "yansi-android"
-version = "1.0.6"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "clientcore",
+ "host",
  "jni 0.21.1",
  "proto",
+ "qrcodegen",
  "serde_json",
 ]
 

@@ -84,7 +84,7 @@ pub fn install_reopen_handler() {
 }
 
 /// Pairing card hint.
-pub const PAIR_NOTE: &str = "Connect a Windows PC, an Android device or another Mac with a 6-digit code. No keys to copy.";
+pub const PAIR_NOTE: &str = "Connect a phone by scanning a QR code, or any other device with a 6-digit code.";
 /// No firewall card on macOS.
 pub const FIREWALL_NOTE: Option<&str> = None;
 

@@ -4,6 +4,7 @@ use anyhow::{bail, Context, Result};
 use chacha20poly1305::ChaCha20Poly1305;
 use proto::crypto::{self, SealedReader, SealedWriter, SessionKeys, CH_UDP};
 use proto::fec::{Assembler, Frame, CLEAR_HDR, KIND_PUNCH, KIND_VIDEO};
+use proto::link::PairLink;
 use proto::msg::Msg;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use crate::remote::{self, Bridge};
@@ -37,6 +38,8 @@ pub struct Conn {
     pub host_msgs: Receiver<Msg>,
     /// The Mac's remote id, once it tells us (save it to connect from anywhere later).
     pub remote_id: Arc<Mutex<Option<String>>>,
+    /// The other side is a phone or tablet (known shortly after connecting).
+    pub android: Arc<AtomicBool>,
     path: Arc<AtomicU8>,
     tcp: TcpStream,
     _bridge: Option<Bridge>,
@@ -119,8 +122,18 @@ fn open_tcp_in(addr: SocketAddr, timeout: Duration) -> Result<TcpStream> {
     Ok(tcp)
 }
 
-/// LAN first (short timeout when a remote id is known), then over the internet.
-fn open_target(t: &Target) -> Result<(TcpStream, SocketAddr, Option<Bridge>)> {
+/// An open connection after the handshake.
+struct Opened {
+    tcp: TcpStream,
+    addr: SocketAddr,
+    bridge: Option<Bridge>,
+    /// Client and host nonce.
+    nonces: ([u8; 32], [u8; 32]),
+}
+
+/// LAN first (short timeout when a remote id is known), then over the internet. The handshake
+/// belongs to the attempt: a firewall may accept a connection and then swallow it.
+fn open_target(t: &Target, mode: u8, device_id: &[u8; 16]) -> Result<Opened> {
     let lan = t.lan.trim();
     let rid = if remote::is_remote_id(t.remote_id) {
         Some(t.remote_id.trim())
@@ -133,26 +146,74 @@ fn open_target(t: &Target) -> Result<(TcpStream, SocketAddr, Option<Bridge>)> {
     let lan = if std::env::var_os("YANSI_NO_LAN").is_some() && rid.is_some() { "" } else { lan };
     if !lan.is_empty() && !remote::is_remote_id(lan) {
         let timeout = Duration::from_millis(if rid.is_some() { 1500 } else { 4000 });
-        match resolve(lan).and_then(|a| open_tcp_in(a, timeout).map(|s| (s, a))) {
-            Ok((s, a)) => return Ok((s, a, None)),
+        let open = |addr: SocketAddr| -> Result<Opened> {
+            let mut tcp = open_tcp_in(addr, timeout)?;
+            tcp.set_read_timeout(Some(Duration::from_secs(3)))?;
+            let nonces = crypto::client_handshake(&mut tcp, mode, device_id)
+                .with_context(|| format!("{addr} does not answer (firewall?)"))?;
+            tcp.set_read_timeout(Some(Duration::from_secs(5)))?;
+            Ok(Opened { tcp, addr, bridge: None, nonces })
+        };
+        match resolve(lan).and_then(open) {
+            Ok(o) => return Ok(o),
             Err(e) if rid.is_none() => return Err(e),
             Err(_) => {}
         }
     }
-    let Some(rid) = rid else { bail!("no address for this Mac") };
+    let Some(rid) = rid else { bail!("no address for this device") };
     let b = remote::open(rid, t.relay)?;
-    let s = open_tcp(b.tcp)?;
-    Ok((s, b.tcp, Some(b)))
+    let mut tcp = open_tcp(b.tcp)?;
+    let nonces = crypto::client_handshake(&mut tcp, mode, device_id)?;
+    Ok(Opened { tcp, addr: b.tcp, bridge: Some(b), nonces })
 }
 
-/// Pair with a host using the 6-digit code it shows. Returns the LAN address (None over
-/// the internet).
-pub fn pair(t: &Target, code: &str, device_name: &str) -> Result<(Option<SocketAddr>, proto::pair::Paired)> {
-    let (mut tcp, addr, bridge) = open_target(t)?;
+/// A finished pairing.
+pub struct PairDone {
+    /// LAN address that answered (None over the internet).
+    pub addr: Option<SocketAddr>,
+    pub paired: proto::pair::Paired,
+    /// The other device kept our offer: it can open this device's screen too.
+    pub offer_kept: bool,
+}
+
+/// Pair with a host using the 6-digit code it shows. `offer` = also let that device open our
+/// own screen (see `proto::pair::client_offer`). `install` = a random id this installation keeps, so
+/// the host can tell a second pairing of this device from another device of the same name.
+pub fn pair(t: &Target, code: &str, device_name: &str, install: &[u8; 16], offer: Option<&PairLink>) -> Result<PairDone> {
+    let Opened { mut tcp, addr, bridge, .. } = open_target(t, crypto::MODE_PAIR, install)?;
     tcp.set_read_timeout(Some(Duration::from_secs(20)))?;
-    crypto::client_handshake(&mut tcp, crypto::MODE_PAIR, &crypto::MASTER_DEVICE)?;
-    let p = proto::pair::client_pair(&mut tcp, code, device_name)?;
-    Ok((if bridge.is_some() { None } else { Some(addr) }, p))
+    let paired = proto::pair::client_pair(&mut tcp, code, device_name)?;
+    let offer_kept = offer.is_some_and(|o| {
+        let _ = tcp.set_read_timeout(Some(Duration::from_secs(4)));
+        proto::pair::client_offer(&mut tcp, &paired, o)
+    });
+    Ok(PairDone { addr: if bridge.is_some() { None } else { Some(addr) }, paired, offer_kept })
+}
+
+/// Pair from a scanned or pasted link: each LAN address in turn, then over the internet.
+pub fn pair_link(l: &PairLink, relay: &str, device_name: &str, install: &[u8; 16], offer: Option<&PairLink>) -> Result<PairDone> {
+    if l.code.is_empty() {
+        bail!("this pairing code has expired");
+    }
+    let mut last = anyhow::anyhow!("no address in this pairing code");
+    for a in &l.addrs {
+        let Ok(sa) = a.parse::<SocketAddr>() else { continue };
+        // Quick check first, so an address of another network costs little.
+        if TcpStream::connect_timeout(&sa, Duration::from_millis(1200)).is_err() {
+            last = anyhow::anyhow!("cannot reach {sa}");
+            continue;
+        }
+        match pair(&Target { lan: a, remote_id: "", relay }, &l.code, device_name, install, offer) {
+            Ok(d) => return Ok(d),
+            // The right device answered: more tries would only use up its 3 attempts.
+            Err(e) if format!("{e:#}").contains("wrong code") => return Err(e),
+            Err(e) => last = e,
+        }
+    }
+    if l.remote_id.is_empty() {
+        return Err(last.context("the other device did not answer on this network"));
+    }
+    pair(&Target { lan: "", remote_id: &l.remote_id, relay }, &l.code, device_name, install, offer)
 }
 
 /// Video cap on the public relay path and the lowest adaptive bitrate (kbps).
@@ -160,7 +221,7 @@ pub const RELAY_KBPS: u32 = 700;
 pub const MIN_KBPS: u32 = 300;
 
 pub fn connect(t: &Target, key: &[u8; 32], device_id: &[u8; 16], o: &Options) -> Result<Conn> {
-    let (mut tcp, addr, bridge) = open_target(t)?;
+    let Opened { tcp, addr, bridge, nonces: (cn, hn) } = open_target(t, crypto::MODE_SESSION, device_id)?;
     // Internet: shards sized to the path, bitrate capped (and adapted below).
     let shard = bridge.as_ref().map_or(0, |b| (b.max_datagram.saturating_sub(proto::fec::CLEAR_HDR + proto::fec::SHARD_HDR + crypto::TAG_LEN + 8)).min(proto::fec::SHARD) as u16);
     let cap = if o.remote_kbps == 0 { 12_000 } else { o.remote_kbps };
@@ -170,7 +231,6 @@ pub fn connect(t: &Target, key: &[u8; 32], device_id: &[u8; 16], o: &Options) ->
         None => o.bitrate_kbps,
     };
     let path = bridge.as_ref().map_or_else(|| Arc::new(AtomicU8::new(remote::PATH_LAN)), |b| b.path.clone());
-    let (cn, hn) = crypto::client_handshake(&mut tcp, crypto::MODE_SESSION, device_id)?;
     let keys = SessionKeys::derive(key, &cn, &hn);
     let mut writer = SealedWriter::new(tcp.try_clone()?, keys.client_to_host.clone());
     let mut reader = SealedReader::new(tcp.try_clone()?, keys.host_to_client.clone());
@@ -179,7 +239,7 @@ pub fn connect(t: &Target, key: &[u8; 32], device_id: &[u8; 16], o: &Options) ->
         Ok(Ok(Msg::Welcome { width, height, udp_port, session })) => (width, height, udp_port, session),
         Ok(Ok(Msg::Bye { reason })) => bail!("host refused: {reason}"),
         Ok(_) => bail!("unexpected reply from host"),
-        Err(_) => bail!("the Mac did not accept this computer. It may have been removed there: pair again."),
+        Err(_) => bail!("the other device did not accept this one. It may have been removed there, or it is not sharing its screen now. If this stays, pair again."),
     };
     tcp.set_read_timeout(Some(Duration::from_secs(10)))?;
 
@@ -197,6 +257,7 @@ pub fn connect(t: &Target, key: &[u8; 32], device_id: &[u8; 16], o: &Options) ->
     let stats = Arc::new(Stats::default());
     stats.bitrate_kbps.store(bitrate_kbps, Ordering::Relaxed);
     let remote_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let android = Arc::new(AtomicBool::new(false));
     let (ctrl_tx, ctrl_rx) = mpsc::channel::<Msg>();
     let (frame_tx, frame_rx) = mpsc::channel::<Frame>();
 
@@ -217,6 +278,7 @@ pub fn connect(t: &Target, key: &[u8; 32], device_id: &[u8; 16], o: &Options) ->
     {
         let stats = stats.clone();
         let remote_id = remote_id.clone();
+        let android = android.clone();
         std::thread::spawn(move || {
             let mut best_rtt = u64::MAX;
             let mut best_at = Instant::now();
@@ -228,6 +290,8 @@ pub fn connect(t: &Target, key: &[u8; 32], device_id: &[u8; 16], o: &Options) ->
                 if let Msg::RemoteInfo { id } = &m {
                     if remote::is_remote_id(id) {
                         *remote_id.lock().unwrap() = Some(id.clone());
+                    } else if id == proto::msg::INFO_ANDROID {
+                        android.store(true, Ordering::Relaxed);
                     }
                     continue;
                 }
@@ -299,7 +363,9 @@ pub fn connect(t: &Target, key: &[u8; 32], device_id: &[u8; 16], o: &Options) ->
         let tx = ctrl_tx.clone();
         let stats = stats.clone();
         let path = path.clone();
-        let target = bitrate_kbps;
+        // What the user asked for, not the relay's start value: most connections begin on the
+        // relay and turn direct a moment later.
+        let target = o.bitrate_kbps.min(cap);
         std::thread::spawn(move || {
             let debug = std::env::var_os("YANSI_DEBUG").is_some();
             let (mut rx0, mut lost0) = (0u64, 0u64);
@@ -359,6 +425,7 @@ pub fn connect(t: &Target, key: &[u8; 32], device_id: &[u8; 16], o: &Options) ->
         stats,
         host_msgs: host_rx,
         remote_id,
+        android,
         path,
         tcp,
         _bridge: bridge,

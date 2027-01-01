@@ -1,11 +1,15 @@
 //! JNI bridge for the Android client (Kotlin class com.erdevirlabs.yansi.Native).
-//! Video frames are handed to Kotlin as Annex-B H.264 for MediaCodec.
+//! Video frames are handed to Kotlin as Annex-B H.264 for MediaCodec. `host.rs` is the other
+//! direction: this phone's own screen.
+
+mod host;
 
 use clientcore::net::{self, Conn, Options, Target};
 use jni::objects::{JByteBuffer, JClass, JString};
 use jni::sys::{jboolean, jfloat, jint, jlong, jstring, JNI_TRUE};
 use jni::JNIEnv;
 use proto::fec::Frame;
+use proto::link::{self, PairLink};
 use proto::msg::Msg;
 use serde_json::json;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -60,33 +64,72 @@ pub extern "system" fn Java_com_erdevirlabs_yansi_Native_lastError(mut env: JNIE
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_erdevirlabs_yansi_Native_discover(mut env: JNIEnv, _c: JClass, wait_ms: jint) -> jstring {
-    let found = clientcore::discover(proto::DEFAULT_PORT, Duration::from_millis(wait_ms.max(200) as u64));
+    let mut found = clientcore::discover(proto::DEFAULT_PORT, Duration::from_millis(wait_ms.max(200) as u64));
+    // While sharing, this phone answers its own search.
+    let own = yansi_host::state::lan_ips();
+    found.retain(|(a, _)| !own.iter().any(|ip| a.ip() == *ip));
     let v: Vec<_> = found.iter().map(|(a, n)| json!({"addr": a.to_string(), "name": n})).collect();
     out(&mut env, &serde_json::Value::Array(v).to_string())
 }
 
+/// Pair with `target`: an address or Remote ID plus the 6-digit `code`, or a whole pairing link
+/// (then `code` is ignored). `offer` = the other side may open this phone's screen later.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_erdevirlabs_yansi_Native_pair(
     mut env: JNIEnv,
     _c: JClass,
-    host: JString,
+    target: JString,
     code: JString,
     name: JString,
     relay: JString,
+    offer: jboolean,
 ) -> jstring {
-    let (host, code, name, relay) = (jstr(&mut env, &host), jstr(&mut env, &code), jstr(&mut env, &name), jstr(&mut env, &relay));
-    let rid = if clientcore::remote::is_remote_id(&host) { host.trim().to_lowercase() } else { String::new() };
-    let r = match net::pair(&Target { lan: &host, remote_id: "", relay: &relay }, &code, &name) {
-        Ok((addr, p)) => json!({
-            "name": p.host_name,
-            "addr": addr.map(|a| a.to_string()).unwrap_or_default(),
-            "remoteId": rid,
-            "deviceId": proto::pair::hex(&p.device_id),
-            "key": proto::pair::hex(&p.key),
-        }),
+    let (target, code, name, relay) = (jstr(&mut env, &target), jstr(&mut env, &code), jstr(&mut env, &name), jstr(&mut env, &relay));
+    let r = pair(&target, &code, &name, &relay, offer == JNI_TRUE).unwrap_or_else(|e| json!({"error": format!("{e:#}")}));
+    out(&mut env, &r.to_string())
+}
+
+fn pair(target: &str, code: &str, name: &str, relay: &str, offer: bool) -> anyhow::Result<serde_json::Value> {
+    let offer = if offer { host::offer() } else { None };
+    let install = host::install_id();
+    let (done, first_addr, rid) = if link::is_link(target) {
+        let l = PairLink::parse(target)?;
+        let d = net::pair_link(&l, relay, name, &install, offer.as_ref())?;
+        (d, l.addrs.first().cloned().unwrap_or_default(), l.remote_id)
+    } else {
+        let rid = if clientcore::remote::is_remote_id(target) { target.trim().to_lowercase() } else { String::new() };
+        let d = net::pair(&Target { lan: target, remote_id: "", relay }, code, name, &install, offer.as_ref())?;
+        (d, String::new(), rid)
+    };
+    if let (true, Some(o)) = (done.offer_kept, &offer) {
+        host::keep_offer(&done.paired.host_name, &rid, o);
+    }
+    Ok(json!({
+        "name": done.paired.host_name,
+        "addr": done.addr.map(|a| a.to_string()).unwrap_or(first_addr),
+        "remoteId": rid,
+        "deviceId": proto::pair::hex(&done.paired.device_id),
+        "key": proto::pair::hex(&done.paired.key),
+        "both": done.offer_kept,
+    }))
+}
+
+/// What a pairing link says: {name, addr, remoteId}, for an offer also {deviceId, key}; or {error}.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_erdevirlabs_yansi_Native_readLink(mut env: JNIEnv, _c: JClass, text: JString) -> jstring {
+    let text = jstr(&mut env, &text);
+    let v = match PairLink::parse(&text) {
+        Ok(l) => {
+            let mut v = json!({"name": l.name, "addr": l.addrs.first().cloned().unwrap_or_default(), "remoteId": l.remote_id});
+            if let Some((id, key)) = l.grant {
+                v["deviceId"] = proto::pair::hex(&id).into();
+                v["key"] = proto::pair::hex(&key).into();
+            }
+            v
+        }
         Err(e) => json!({"error": format!("{e:#}")}),
     };
-    out(&mut env, &r.to_string())
+    out(&mut env, &v.to_string())
 }
 
 #[unsafe(no_mangle)]
@@ -279,6 +322,7 @@ pub extern "system" fn Java_com_erdevirlabs_yansi_Native_stats(mut env: JNIEnv, 
         "kbps": st.bitrate_kbps.load(Relaxed),
         "path": s.conn.path(),
         "pathLabel": s.conn.path_label(),
+        "android": s.conn.android.load(Relaxed),
         "remoteId": s.conn.remote_id.lock().unwrap().clone().unwrap_or_default(),
     });
     out(&mut env, &v.to_string())

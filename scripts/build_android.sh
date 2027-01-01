@@ -23,9 +23,16 @@ export AR_x86_64_linux_android=$BIN/llvm-ar
 export RUSTFLAGS="--remap-path-prefix=$HOME=~"
 cd "$ROOT"
 JNI=android/app/src/main/jniLibs
+# YANSI_ABIS=arm64-v8a builds only that one (quick tests).
 for t in aarch64-linux-android:arm64-v8a armv7-linux-androideabi:armeabi-v7a x86_64-linux-android:x86_64; do
   triple=${t%%:*}; abi=${t##*:}
-  cargo build --release -p yansi-android --target $triple 2>&1 | grep -E "^(error|warning)" -A6 || true
+  [[ -n ${YANSI_ABIS:-} && " $YANSI_ABIS " != *" $abi "* ]] && continue
+  # Stop on a build error: an old libyansi.so must never end up in the app.
+  LOG=$(mktemp -t yansi-android)
+  if ! cargo build --release -p yansi-android --target $triple >$LOG 2>&1; then
+    grep -E "^error" -A8 $LOG || tail -30 $LOG; echo "ERROR: Rust build for $triple failed"; exit 1
+  fi
+  grep -E "^warning" -A6 $LOG || true; rm -f $LOG
   mkdir -p $JNI/$abi
   cp target/$triple/release/libyansi.so $JNI/$abi/
   $BIN/llvm-strip $JNI/$abi/libyansi.so

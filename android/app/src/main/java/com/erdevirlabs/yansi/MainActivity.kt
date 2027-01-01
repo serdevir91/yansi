@@ -11,7 +11,6 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.provider.Settings
 import android.text.InputFilter
 import android.text.InputType
 import android.util.TypedValue
@@ -38,9 +37,11 @@ class MainActivity : Activity(), ExtrasHost {
     private lateinit var updates: AppUpdates
     private lateinit var supporter: Supporter
     private var helpOpen = false
+    private lateinit var share: SharePanel
 
     /** Current colours, set by [Palette.apply] (theme + accent). */
     companion object {
+        private const val SCAN = 41
         var BG = 0xFF0F1115.toInt()
         var CARD = 0xFF1A1D24.toInt()
         var CARD_HI = 0xFF232731.toInt()
@@ -53,16 +54,16 @@ class MainActivity : Activity(), ExtrasHost {
         var BAD = 0xFFFF6464.toInt()
     }
 
-    private val dialogTheme get() =
+    internal val dialogTheme get() =
         if (Palette.light) android.R.style.Theme_DeviceDefault_Light_Dialog_Alert else android.R.style.Theme_DeviceDefault_Dialog_Alert
 
     /** Translucent tint of a colour, for banners and pills. */
-    private fun tint(c: Int, alpha: Int) = (c and 0x00FFFFFF) or (alpha shl 24)
+    internal fun tint(c: Int, alpha: Int) = (c and 0x00FFFFFF) or (alpha shl 24)
 
     override fun refresh() { if (!isFinishing) render() }
     override fun showBanner(msg: String, err: Boolean) { banner = Pair(msg, err); refresh() }
 
-    private fun dp(v: Float) = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, resources.displayMetrics).toInt()
+    internal fun dp(v: Float) = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, resources.displayMetrics).toInt()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -76,17 +77,48 @@ class MainActivity : Activity(), ExtrasHost {
         if (demo) store.saveHosts(listOf(
             SavedHost("Studio MacBook Pro", "192.168.1.20:9300", "demo", "demo", 2, "a".repeat(64)),
             SavedHost("Office PC", "", "demo", "demo", 1, "b".repeat(64))))
+        HostBridge.init(this)
+        share = SharePanel(this)
         updates = AppUpdates(this, this)
         supporter = Supporter(this, this, store)
         list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20f), dp(20f), dp(20f), dp(32f)) }
         val scroll = ScrollView(this).apply { setBackgroundColor(BG); addView(list); fitsSystemWindows = true }
         setContentView(scroll)
         render()
+        if (savedInstanceState == null) pairIntent(intent)
         updates.onIntent(intent)
         if (store.autoUpdate) updates.check(false)
     }
 
+    /** A pairing code scanned with the phone's own camera app. */
+    private fun pairIntent(i: Intent?) {
+        val link = i?.takeIf { it.action == Intent.ACTION_VIEW }?.dataString ?: return
+        linkDialog(link, scanned = false)
+    }
+
+    private fun scan() = @Suppress("DEPRECATION") startActivityForResult(Intent(this, ScanActivity::class.java), SCAN)
+
+    override fun onRequestPermissionsResult(req: Int, p: Array<out String>, r: IntArray) {
+        super.onRequestPermissionsResult(req, p, r)
+        share.onPermissionResult(req)
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(req: Int, res: Int, data: Intent?) {
+        if (req == SCAN) {
+            val link = data?.getStringExtra("text")
+            if (res == RESULT_OK && link != null) linkDialog(link, scanned = true)
+            else data?.getStringExtra("error")?.let { showBanner(it, true) }
+        } else share.onActivityResult(req, res, data)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) share.onFocus()
+    }
+
     override fun onDestroy() {
+        share.close()
         updates.close()
         supporter.close()
         super.onDestroy()
@@ -95,6 +127,7 @@ class MainActivity : Activity(), ExtrasHost {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        pairIntent(intent)
         updates.onIntent(intent)
     }
 
@@ -107,27 +140,26 @@ class MainActivity : Activity(), ExtrasHost {
         if (store.sessions >= 3 && !store.reviewAsked) { store.reviewAsked = true; Rating.ask(this) }
     }
 
-    private fun deviceName(): String =
-        Settings.Global.getString(contentResolver, "device_name")?.takeIf { it.isNotBlank() } ?: "${Build.MANUFACTURER} ${Build.MODEL}"
+    private fun deviceName() = HostBridge.deviceName(this)
 
     // ---- UI helpers ----
-    private fun text(s: String, size: Float = 15f, color: Int = TEXT, bold: Boolean = false) = TextView(this).apply {
+    internal fun text(s: String, size: Float = 15f, color: Int = TEXT, bold: Boolean = false) = TextView(this).apply {
         text = s; textSize = size; setTextColor(color); if (bold) typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         setLineSpacing(0f, 1.15f)
     }
 
-    private fun rounded(color: Int, radius: Float, stroke: Int = 0) = GradientDrawable().apply {
+    internal fun rounded(color: Int, radius: Float, stroke: Int = 0) = GradientDrawable().apply {
         cornerRadius = dp(radius).toFloat(); setColor(color); if (stroke != 0) setStroke(dp(1f), stroke)
     }
 
-    private fun card(top: Float = 10f): LinearLayout = LinearLayout(this).apply {
+    internal fun card(top: Float = 10f): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
         setPadding(dp(16f), dp(14f), dp(16f), dp(14f))
         background = rounded(CARD, 16f, LINE)
         layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(top) }
     }
 
-    private fun button(label: String, primary: Boolean = false, color: Int = TEXT, onClick: () -> Unit) = TextView(this).apply {
+    internal fun button(label: String, primary: Boolean = false, color: Int = TEXT, onClick: () -> Unit) = TextView(this).apply {
         text = label; textSize = 14f; gravity = Gravity.CENTER
         typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         setTextColor(if (primary) Color.WHITE else color)
@@ -139,7 +171,7 @@ class MainActivity : Activity(), ExtrasHost {
     }
 
     /** Small coloured label: "On this network", "Anywhere", ... */
-    private fun pill(label: String, color: Int) = TextView(this).apply {
+    internal fun pill(label: String, color: Int) = TextView(this).apply {
         text = label; textSize = 11.5f; setTextColor(color)
         typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         background = rounded((color and 0x00FFFFFF) or 0x26000000, 20f)
@@ -157,14 +189,14 @@ class MainActivity : Activity(), ExtrasHost {
         })
     }
 
-    private fun row(left: View, vararg right: View): LinearLayout = LinearLayout(this).apply {
+    internal fun row(left: View, vararg right: View): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
         addView(left, LinearLayout.LayoutParams(0, -2, 1f))
         for (r in right) addView(r)
     }
 
-    private fun column(vararg v: View) = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; v.forEach { addView(it) } }
+    internal fun column(vararg v: View) = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; v.forEach { addView(it) } }
 
     private fun logo() = TextView(this).apply {
         text = "Y"; textSize = 22f; setTextColor(Color.WHITE); gravity = Gravity.CENTER
@@ -173,7 +205,7 @@ class MainActivity : Activity(), ExtrasHost {
         layoutParams = LinearLayout.LayoutParams(dp(46f), dp(46f)).apply { marginEnd = dp(14f) }
     }
 
-    private fun blend(a: Int, b: Int, t: Float): Int {
+    internal fun blend(a: Int, b: Int, t: Float): Int {
         fun ch(sh: Int) = ((((a shr sh) and 0xFF) * (1 - t)) + (((b shr sh) and 0xFF) * t)).toInt() shl sh
         return 0xFF000000.toInt() or ch(16) or ch(8) or ch(0)
     }
@@ -190,7 +222,7 @@ class MainActivity : Activity(), ExtrasHost {
                     (layoutParams as LinearLayout.LayoutParams).apply { marginStart = dp(8f); topMargin = 0 }
                 })
             }
-            addView(column(title, text("Your computer, on this phone", 13f, DIM)), LinearLayout.LayoutParams(0, -2, 1f))
+            addView(column(title, text("Any screen, on any device", 13f, DIM)), LinearLayout.LayoutParams(0, -2, 1f))
             addView(button("Settings") { settingsDialog() })
         })
         val upd = updates.status ?: updates.available
@@ -211,11 +243,16 @@ class MainActivity : Activity(), ExtrasHost {
             })
         }
 
-        section("Your computers")
+        list.addView(card(16f).apply {
+            addView(row(column(text("Connect a device", 16f, bold = true), text("Scan the QR code it shows. One scan pairs both ways.", 13f, DIM)),
+                button("Scan QR code", true) { scan() }))
+        })
+
+        section("Your devices")
         val hosts = store.hosts().sortedByDescending { it.lastUsed }
         if (hosts.isEmpty()) list.addView(card().apply {
-            addView(text("No computer paired yet", 16f, bold = true))
-            addView(text("Install Yansi Host on your Mac or Windows PC, then pair it from the list below.", 13f, DIM).apply { setPadding(0, dp(4f), 0, 0) })
+            addView(text("Nothing paired yet", 16f, bold = true))
+            addView(text("Computer: install Yansi Host (erdevirlabs.com/apps/yansi), choose Pair New Device and scan its code. Phone or tablet: open Yansi there and tap Share this screen.", 13f, DIM).apply { setPadding(0, dp(4f), 0, 0) })
         })
         for (h in hosts) {
             val here = discovered.any { it.second == h.name || (h.addr.isNotEmpty() && it.first.substringBefore(':') == h.addr.substringBefore(':')) }
@@ -236,6 +273,8 @@ class MainActivity : Activity(), ExtrasHost {
             })
         }
 
+        share.addTo(list) { s -> section(s) }
+
         section("On this network", TextView(this).apply {
             text = if (discovering) "Searching..." else "Refresh"; textSize = 13f; setTextColor(ACCENT)
             setPadding(dp(12f), dp(6f), dp(6f), dp(6f)); setOnClickListener { discover() }
@@ -243,9 +282,9 @@ class MainActivity : Activity(), ExtrasHost {
         val fresh = discovered.filter { d -> hosts.none { it.name == d.second || (it.addr.isNotEmpty() && it.addr.substringBefore(':') == d.first.substringBefore(':')) } }
         if (fresh.isEmpty()) {
             val msg = when {
-                discovering -> "Looking for computers running Yansi Host..."
-                discovered.isEmpty() -> "Nothing found. Is Yansi Host running on a computer on this Wi-Fi?"
-                else -> "Every computer found here is already paired."
+                discovering -> "Looking for computers and phones..."
+                discovered.isEmpty() -> "Nothing found. Start Yansi Host on a computer, or Share this screen on another phone, on this Wi-Fi."
+                else -> "Every device found here is already paired."
             }
             list.addView(card().apply { addView(text(msg, 14f, DIM)) })
         }
@@ -256,7 +295,7 @@ class MainActivity : Activity(), ExtrasHost {
             })
         }
 
-        section("Add a computer")
+        section("Add by address")
         val edit = EditText(this).apply {
             hint = "IP address or Remote ID"; setTextColor(TEXT); setHintTextColor(DIM); textSize = 15f
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
@@ -265,9 +304,9 @@ class MainActivity : Activity(), ExtrasHost {
         list.addView(card().apply {
             addView(row(edit, button("Pair") {
                 val a = edit.text.toString().trim()
-                if (a.isNotEmpty()) pairDialog(if (isRemoteId(a)) "your computer" else a, a)
+                if (a.isNotEmpty()) pairDialog(if (isRemoteId(a)) "your device" else a, a)
             }))
-            addView(text("Use the IP address when the computer is not found automatically. Away from home, use the Remote ID shown in Yansi Host under Remote access.", 12f, DIM).apply { setPadding(0, dp(8f), 0, 0) })
+            addView(text("For a device that is not found automatically. Away from home, use the Remote ID shown in Yansi Host under Remote access.", 12f, DIM).apply { setPadding(0, dp(8f), 0, 0) })
         })
 
         section("How to use", TextView(this).apply {
@@ -276,6 +315,9 @@ class MainActivity : Activity(), ExtrasHost {
         })
         if (helpOpen) list.addView(card().apply {
             for ((t, d) in listOf(
+                "Computer on this phone" to "Scan the QR code of Yansi Host on the computer, then tap Connect.",
+                "This phone on a computer" to "Tap Share this screen below. On the computer open Yansi: the phone is in the list (a computer whose code you scanned needs no code). Right click = Back, middle click = Home.",
+                "Phone to phone" to "Share the screen on one phone and scan its code with the other.",
                 "Touch mode" to "Tap = click. Double-tap = double-click. Touch, hold, then move = drag (long hold without moving = right click). Two fingers = scroll (flick to keep scrolling), two-finger tap = right click, pinch = zoom.",
                 "Trackpad mode" to "Slide to move the pointer like a laptop touchpad. Tap = click, tap then slide = drag.",
                 "Toolbar" to "Tap the handle at the top: keyboard, copy, paste, mode, fit, stats, disconnect.",
@@ -328,15 +370,62 @@ class MainActivity : Activity(), ExtrasHost {
     private fun confirmForget(h: SavedHost) {
         AlertDialog.Builder(this, dialogTheme)
             .setTitle("Forget ${h.name}?")
-            .setMessage("You will need to pair again to connect. You can also remove this phone in Yansi Host on the computer.")
+            .setMessage("You will need to pair again to connect. You can also remove this phone on the other device.")
             .setPositiveButton("Forget") { _, _ -> store.saveHosts(store.hosts().filter { it.name != h.name }); render() }
             .setNegativeButton("Keep", null)
             .show()
     }
 
+    private fun paired(r: JSONObject) {
+        val h = store.upsert(SavedHost(r.getString("name"), r.getString("addr"), r.getString("deviceId"), r.getString("key"),
+            remoteId = r.optString("remoteId", "")))
+        banner = Pair("Paired with ${h.name}." + if (r.optBoolean("both")) " It can open this phone's screen while you share it." else "", false)
+        render()
+        connect(h)
+    }
+
+    private fun bothWays(name: String) = android.widget.CheckBox(this).apply {
+        text = "Also let $name open this phone's screen, only while I share it"
+        textSize = 13f; setTextColor(TEXT); isChecked = true
+    }
+
+    /** After a scan: say who it is, then pair without typing anything. */
+    private fun linkDialog(link: String, scanned: Boolean) {
+        val info = JSONObject(Native.readLink(link))
+        if (info.has("error")) { showBanner("This code cannot be used: ${info.getString("error")}.", true); return }
+        val name = info.getString("name")
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(24f), dp(12f), dp(24f), 0) }
+        box.addView(text("You will see and control $name from this phone. Only pair with your own devices.", 14f))
+        // A link from outside the app (a web page, a message) must not preselect access to this phone.
+        val both = bothWays(name).also { it.isChecked = scanned; box.addView(it) }
+        val status = text("", 13f, DIM).apply { setPadding(0, dp(8f), 0, 0) }
+        box.addView(status)
+        val dlg = AlertDialog.Builder(this, dialogTheme).setTitle("Pair with $name?").setView(box)
+            .setPositiveButton("Pair", null).setNegativeButton("Cancel", null).create()
+        dlg.setOnShowListener {
+            val ok = dlg.getButton(AlertDialog.BUTTON_POSITIVE)
+            ok.setOnClickListener {
+                ok.isEnabled = false
+                status.setTextColor(DIM); status.text = "Pairing..."
+                Thread {
+                    val r = JSONObject(Native.pair(link, "", deviceName(), store.relayUrl, both.isChecked))
+                    ui.post {
+                        if (isFinishing) return@post
+                        if (r.has("error")) {
+                            ok.isEnabled = true
+                            status.setTextColor(BAD)
+                            status.text = "Pairing failed. The code works for 2 minutes: show a new one and scan again. (${r.getString("error")})"
+                        } else { dlg.dismiss(); paired(r) }
+                    }
+                }.start()
+            }
+        }
+        dlg.show()
+    }
+
     private fun pairDialog(name: String, addr: String) {
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(24f), dp(12f), dp(24f), 0) }
-        box.addView(text("On the computer, click the Yansi Host icon (menu bar on a Mac, tray on Windows) and choose Pair New Device. Type the 6-digit code it shows.", 14f))
+        box.addView(text("Computer: click the Yansi Host icon (menu bar on a Mac, tray on Windows) and choose Pair New Device. Phone: tap Share this screen in Yansi. Type the 6-digit code it shows.", 14f))
         val code = EditText(this).apply {
             inputType = InputType.TYPE_CLASS_NUMBER
             filters = arrayOf(InputFilter.LengthFilter(6))
@@ -346,6 +435,7 @@ class MainActivity : Activity(), ExtrasHost {
         box.addView(code)
         val status = text("", 13f, BAD)
         box.addView(status)
+        val both = bothWays("the other device").also { box.addView(it) }
         val dlg = AlertDialog.Builder(this, dialogTheme)
             .setTitle("Pair with $name")
             .setView(box)
@@ -360,23 +450,18 @@ class MainActivity : Activity(), ExtrasHost {
                 ok.isEnabled = false
                 status.setTextColor(DIM); status.text = if (isRemoteId(addr)) "Pairing over the internet..." else "Pairing..."
                 Thread {
-                    val r = JSONObject(Native.pair(addr, c, deviceName(), store.relayUrl))
+                    val r = JSONObject(Native.pair(addr, c, deviceName(), store.relayUrl, both.isChecked))
                     ui.post {
                         if (r.has("error")) {
                             ok.isEnabled = true
                             status.setTextColor(BAD)
                             val e = r.getString("error")
-                            status.text = if (e.contains("wrong")) "Wrong code. Check the code on the computer and try again."
-                                else "Pairing failed. Make sure the computer shows a pairing code. ($e)"
+                            status.text = if (e.contains("wrong code")) "Wrong code. Check the code on the other device and try again."
+                                else "Pairing failed. Make sure the other device shows a pairing code. ($e)"
                             code.setText("")
                         } else {
                             dlg.dismiss()
-                            val h = SavedHost(r.getString("name"), r.getString("addr"), r.getString("deviceId"), r.getString("key"),
-                                remoteId = r.optString("remoteId", ""))
-                            store.upsert(h)
-                            banner = Pair("Paired with ${h.name}.", false)
-                            render()
-                            connect(h)
+                            paired(r)
                         }
                     }
                 }.start()
@@ -462,6 +547,12 @@ class MainActivity : Activity(), ExtrasHost {
         choice("Pinch", Gestures.PINCH_MODES, store.pinch) { store.pinch = it }
         for (slot in Gestures.SLOTS) choice(slot.label, Gestures.ACTIONS, store.gesture(slot.key)) { store.setGesture(slot.key, it) }
         link("Reset gestures") { close { store.resetGestures(); settingsDialog() } }
+        head("Keyboard and screen")
+        choice("Phone keyboard", listOf(
+            "normal" to "Normal: suggestions, swipe and voice typing",
+            "plain" to "Plain: learns nothing (better for passwords)",
+        ), store.phoneKeyboard) { store.phoneKeyboard = it }
+        choice("Screen rotation while connected", Gestures.ROTATIONS, store.orientation) { store.orientation = it }
         head("Appearance")
         val themes = listOf("system" to "System", "light" to "Light", "dark" to "Dark", "amoled" to "Black")
         chips(*themes.map { it.second to (store.theme == it.first) }.toTypedArray()) { i ->

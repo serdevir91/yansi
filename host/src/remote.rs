@@ -11,6 +11,7 @@ use iroh::endpoint::{presets, Connection};
 use iroh::{Endpoint, RelayMode, RelayUrl, SecretKey};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
@@ -49,6 +50,11 @@ fn secret_key() -> Result<SecretKey> {
     Ok(key)
 }
 
+/// This device's endpoint id (creates the key on first use), also while remote access sleeps.
+pub fn own_id() -> Result<String> {
+    Ok(secret_key()?.public().to_string())
+}
+
 /// Start remote access in the background (no-op when switched off in settings).
 pub fn start(state: Arc<HostState>) {
     let set = state.settings.lock().unwrap().clone();
@@ -73,6 +79,9 @@ pub fn start(state: Arc<HostState>) {
                     state.status.lock().unwrap().remote.error = Some(format!("{e:#}"));
                     state.status.lock().unwrap().remote.online = false;
                     state.notify();
+                }
+                if state.stop.load(Ordering::SeqCst) {
+                    return;
                 }
                 tokio::time::sleep(Duration::from_secs(wait)).await;
                 wait = (wait * 2).min(60);
@@ -104,7 +113,7 @@ async fn serve(state: Arc<HostState>) -> Result<()> {
         let ep = ep.clone();
         let state = state.clone();
         tokio::spawn(async move {
-            loop {
+            while !state.stop.load(Ordering::SeqCst) {
                 let online = tokio::time::timeout(Duration::from_secs(10), ep.online()).await.is_ok();
                 let relay = ep.addr().relay_urls().next().map(|u| u.to_string());
                 let changed = {
@@ -127,7 +136,16 @@ async fn serve(state: Arc<HostState>) -> Result<()> {
         _ => IpAddr::V4(Ipv4Addr::LOCALHOST),
     };
     let target = SocketAddr::new(local_ip, set.port);
-    while let Some(incoming) = ep.accept().await {
+    loop {
+        let incoming = tokio::select! {
+            i = ep.accept() => i,
+            _ = stopped(&state) => {
+                ep.close().await;
+                state.status.lock().unwrap().remote.online = false;
+                return Ok(());
+            }
+        };
+        let Some(incoming) = incoming else { break };
         let Ok(accepting) = incoming.accept() else { continue };
         tokio::spawn(async move {
             match accepting.await {
@@ -141,6 +159,12 @@ async fn serve(state: Arc<HostState>) -> Result<()> {
         });
     }
     anyhow::bail!("remote endpoint closed")
+}
+
+async fn stopped(state: &HostState) {
+    while !state.stop.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 }
 
 /// Pipe one remote connection into the local listener until either side closes.

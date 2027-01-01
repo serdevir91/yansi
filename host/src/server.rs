@@ -37,7 +37,16 @@ struct Shared {
 pub fn run(state: Arc<HostState>) -> Result<()> {
     let set = state.settings.lock().unwrap().clone();
     let addr = format!("{}:{}", set.bind, set.port);
-    let bound = TcpListener::bind(&addr).and_then(|l| UdpSocket::bind(&addr).map(|u| (l, u)));
+    let bind = || TcpListener::bind(&addr).and_then(|l| UdpSocket::bind(&addr).map(|u| (l, u)));
+    let mut bound = bind();
+    // Sharing switched off and on again: the old session may hold the port for a moment.
+    for _ in 0..if cfg!(target_os = "android") { 15 } else { 0 } {
+        if bound.is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        bound = bind();
+    }
     let (listener, udp) = match bound {
         Ok(x) => x,
         Err(e) => {
@@ -69,12 +78,17 @@ pub fn run(state: Arc<HostState>) -> Result<()> {
             }
         }));
     }
-    {
+    let rx = {
         let sh = shared.clone();
-        std::thread::spawn(move || udp_rx(sh));
-    }
+        let _ = sh.udp.set_read_timeout(Some(Duration::from_millis(500)));
+        std::thread::spawn(move || udp_rx(sh))
+    };
 
     for conn in listener.incoming() {
+        // `stop` sets the flag and then connects once to wake this loop.
+        if state.stop.load(Ordering::SeqCst) {
+            break;
+        }
         let Ok(conn) = conn else { continue };
         // Bound unauthenticated connections so nobody can exhaust threads.
         if shared.pending.load(Ordering::SeqCst) >= MAX_PENDING {
@@ -90,7 +104,20 @@ pub fn run(state: Arc<HostState>) -> Result<()> {
             }
         });
     }
+    state.kick_session();
+    *state.kick.lock().unwrap() = None;
+    let _ = rx.join();
+    state.status.lock().unwrap().listening = None;
+    state.notify();
+    log("stopped listening");
     Ok(())
+}
+
+/// End `run` (and remote access) from another thread.
+pub fn stop(state: &HostState) {
+    state.stop.store(true, Ordering::SeqCst);
+    let port = state.settings.lock().unwrap().port;
+    let _ = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_millis(500));
 }
 
 /// H.264 QP ceiling on the local network: text stays crisp after scrolling or window moves.
@@ -104,7 +131,7 @@ fn udp_rx(sh: Arc<Shared>) {
     announce.extend_from_slice(proto::MAGIC);
     announce.extend_from_slice(&name);
     let mut window = (Instant::now(), 0u32);
-    loop {
+    while !sh.state.stop.load(Ordering::SeqCst) {
         let Ok((n, src)) = sh.udp.recv_from(&mut buf) else { continue };
         if n >= DISCOVER_LEN && buf[0] == KIND_DISCOVER && &buf[1..5] == proto::MAGIC {
             if !sh.state.settings.lock().unwrap().discovery {
@@ -166,7 +193,7 @@ fn session(sh: Arc<Shared>, mut stream: TcpStream) -> Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     let hs = crypto::host_handshake(&mut stream)?;
     if hs.mode == MODE_PAIR {
-        return pair_session(&sh, stream, peer);
+        return pair_session(&sh, stream, peer, hs.device_id);
     }
     let Some((psk, device_name)) = sh.state.key_for(&hs.device_id) else {
         log(format!("rejected {peer}: unknown device"));
@@ -227,6 +254,10 @@ fn session(sh: Arc<Shared>, mut stream: TcpStream) -> Result<()> {
         }
     }
 
+    if cfg!(target_os = "android") {
+        writer.lock().unwrap().send(&Msg::RemoteInfo { id: proto::msg::INFO_ANDROID.into() }.encode())?;
+    }
+
     sh.state.touch_device(&hs.device_id);
     sh.state.status.lock().unwrap().session = Some(SessionInfo {
         id,
@@ -280,7 +311,7 @@ struct StreamOpts {
     internet: bool,
 }
 
-fn pair_session(sh: &Arc<Shared>, mut stream: TcpStream, peer: SocketAddr) -> Result<()> {
+fn pair_session(sh: &Arc<Shared>, mut stream: TcpStream, peer: SocketAddr, install: [u8; 16]) -> Result<()> {
     let Some(code) = sh.state.active_code() else {
         log(format!("pairing attempt from {peer} while pairing is off"));
         std::thread::sleep(Duration::from_secs(1));
@@ -288,11 +319,21 @@ fn pair_session(sh: &Arc<Shared>, mut stream: TcpStream, peer: SocketAddr) -> Re
     };
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     match pair::host_pair(&mut stream, &code, &sh.state.host_name)? {
-        pair::HostPairResult::Paired { name, device_id, key } => {
-            sh.state.add_device(name.clone(), device_id, key);
+        pair::HostPairResult::Paired { name, device_id, key, aead } => {
+            sh.state.add_device(name.clone(), device_id, key, install);
             sh.state.cancel_pairing();
             sh.state.set_notice(format!("Paired with {name}"));
             log(format!("paired new device {name} from {peer}"));
+            // A phone that scanned our code may let us open its screen too.
+            stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+            if let Some(offer) = pair::host_offer(&mut stream, &aead) {
+                let kept = sys::save_offer(&offer);
+                pair::host_offer_ack(&mut stream, kept);
+                if kept {
+                    sh.state.set_notice(format!("Paired with {name}. You can also open its screen in Yansi while it is sharing."));
+                    log(format!("{name} can be viewed from here too"));
+                }
+            }
         }
         pair::HostPairResult::WrongCode => {
             log(format!("wrong pairing code from {peer}"));
@@ -337,13 +378,13 @@ fn stream_session(
     // so those parts sharpen too. Less often over the internet to save bandwidth.
     let refresh_every = if !internet { Duration::from_millis(1000) } else { Duration::from_millis(4000) };
 
-    let cap = {
+    let on_frame: Arc<dyn Fn(capture::Frame) + Send + Sync> = {
         let enc = encoder.clone();
         let kf = keyframe.clone();
         let last_pb = last_pb.clone();
         let last_encode = last_encode.clone();
         let refine = refine.clone();
-        capture::Capture::start(display_id, width, height, fps, show_cursor, move |frame| {
+        Arc::new(move |frame| {
             // Encode and remember the buffer under one lock, with the timestamp taken inside it:
             // the pump below re-encodes `last_pb`, and without this it could encode the previous
             // picture after this newer one (text jumping back and forth while scrolling).
@@ -354,7 +395,71 @@ fn stream_session(
             drop(guard);
             *last_encode.lock().unwrap() = Instant::now();
             refine.store(0, Ordering::SeqCst);
-        })?
+        })
+    };
+    let start_capture = {
+        let on_frame = on_frame.clone();
+        move |display: capture::DisplayId| {
+            let f = on_frame.clone();
+            capture::Capture::start(display, width, height, fps, show_cursor, move |frame| f(frame))
+        }
+    };
+    let first = start_capture(display_id)?;
+    drop(on_frame);
+    // Display the session shows now; changes when the capture is restarted on a new display.
+    let cur_display = Arc::new(Mutex::new(display_id));
+
+    // Watchdog: ScreenCaptureKit stops the stream for good when the display goes away (virtual
+    // display tools recreating their screens, a monitor plugged into a headless Mac). Pick the
+    // display again by its settings index and restart at the same size, so the session and the
+    // encoder stay valid and the client only sees a keyframe.
+    let watchdog = {
+        let stop = stop.clone();
+        let kf = keyframe.clone();
+        let state = sh.state.clone();
+        let cur_display = cur_display.clone();
+        std::thread::spawn(move || {
+            let mut cap = Some(first);
+            let mut display = display_id;
+            let mut lost_at: Option<Instant> = None;
+            let mut fails = 0u32;
+            while !stop.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(250));
+                let lost = cap.as_ref().is_none_or(|c| c.stopped()) || !capture::display_online(display);
+                if !lost {
+                    continue;
+                }
+                if cap.take().is_some() {
+                    log(format!("session {id}: screen capture lost (display changed), restarting"));
+                    lost_at = Some(Instant::now());
+                    fails = 0;
+                }
+                // Let the display list settle before picking again.
+                if lost_at.is_some_and(|t| t.elapsed() < Duration::from_millis(500)) {
+                    continue;
+                }
+                let index = state.settings.lock().unwrap().display;
+                let disp = capture::pick_display(index);
+                match start_capture(disp.id) {
+                    Ok(c) => {
+                        cap = Some(c);
+                        display = disp.id;
+                        *cur_display.lock().unwrap() = disp.id;
+                        kf.store(true, Ordering::SeqCst);
+                        log(format!("session {id}: screen capture restarted"));
+                    }
+                    Err(e) => {
+                        if fails % 20 == 0 {
+                            log(format!("session {id}: screen capture restart failed: {e:#}"));
+                        }
+                        fails += 1;
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
+                }
+            }
+            // Dropping the capture stops it and releases its encoder handle.
+            drop(cap);
+        })
     };
 
     // Pump: keyframes and quality refinement while the screen is static.
@@ -427,12 +532,20 @@ fn stream_session(
         })
     };
 
+    let mut inj_display = display_id;
     let mut inj = input::Injector::new(display_id);
     let res: Result<()> = loop {
         let m = match reader.recv().and_then(|b| Msg::decode(&b)) {
             Ok(m) => m,
             Err(e) => break Err(e),
         };
+        // The capture moved to a new display id: map input onto it.
+        let now_display = *cur_display.lock().unwrap();
+        if now_display != inj_display {
+            inj.release_all();
+            inj = input::Injector::new(now_display);
+            inj_display = now_display;
+        }
         match m {
             Msg::Ping { client_us } => {
                 let _ = writer.lock().unwrap().send(&Msg::Pong { client_us, host_us: proto::now_us() }.encode());
@@ -469,7 +582,7 @@ fn stream_session(
     let _ = clip_thread;
     inj.release_all();
     stop.store(true, Ordering::SeqCst);
-    drop(cap);
+    let _ = watchdog.join();
     let _ = pump.join();
     *last_pb.lock().unwrap() = None;
     drop(encoder);

@@ -4,17 +4,11 @@
 // parent console instead (see platform::sys::attach_console).
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-mod platform;
-mod remote;
-mod server;
-mod state;
-mod ui;
-mod update;
-
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
-use platform::{capture, encoder, ipc, sys};
-use state::{log, HostState};
+use yansi_host::platform::{capture, encoder, ipc, sys};
+use yansi_host::state::{log, HostState};
+use yansi_host::{load_or_create_master_key, platform, remote, server, ui, update};
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -42,7 +36,7 @@ enum Cmd {
     RotateKey,
     /// Check Screen Recording and Accessibility permissions.
     Check,
-    /// Open a 2-minute pairing window in the running host and print the code.
+    /// Open a 2-minute pairing window in the running host and print the code and link.
     Pair,
     /// Show the window of the running host.
     Show,
@@ -66,19 +60,6 @@ enum Cmd {
     },
 }
 
-/// Read the master key, or make one. Only used by older clients and `yansi-host key`.
-pub fn load_or_create_master_key(rotate: bool) -> Result<[u8; 32]> {
-    let p = state::master_key_path();
-    if !rotate {
-        if let Ok(s) = std::fs::read_to_string(&p) {
-            return proto::parse_key(&s);
-        }
-    }
-    let key = proto::crypto::random_nonce();
-    state::write_private(&p, proto::key_to_hex(&key).as_bytes())?;
-    Ok(key)
-}
-
 /// If another copy runs, ask it to show its window and return true.
 fn already_running() -> bool {
     ipc::request(b"show", false).is_ok()
@@ -95,16 +76,12 @@ fn listen_for_show(state: Arc<HostState>) {
         }
         b"rstr" => {
             log("restart requested");
-            crate::restart();
+            yansi_host::restart();
         }
         b"pair" => Some(state.start_pairing()),
+        b"link" => Some(state.pair_link().map(|l| l.encode()).unwrap_or_default()),
         _ => None,
     });
-}
-
-/// Start a fresh copy of the host and end this one.
-pub fn restart() -> ! {
-    sys::restart()
 }
 
 fn main() -> Result<()> {
@@ -129,6 +106,9 @@ fn main() -> Result<()> {
         Some(Cmd::Pair) => {
             let code = ipc::request(b"pair", true).map_err(|_| anyhow::anyhow!("Yansi Host is not running"))?;
             println!("Pairing code: {} {} (valid for 2 minutes)", &code[..3.min(code.len())], &code[3.min(code.len())..]);
+            if let Ok(link) = ipc::request(b"link", true) {
+                println!("Pairing link: {link}");
+            }
             return Ok(());
         }
         Some(Cmd::Osk) => {

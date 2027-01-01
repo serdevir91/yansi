@@ -39,6 +39,13 @@ pub const MAX_CLIPBOARD: usize = 512 * 1024;
 /// keyboard (macOS Accessibility Keyboard, Windows osk.exe). Outside the kVK range, so a host
 /// that predates it ignores it instead of dropping the session on an unknown message tag.
 pub const KEY_TOGGLE_OSK: u16 = 0xF001;
+/// Phone buttons, understood by Android hosts only.
+pub const KEY_PHONE_BACK: u16 = 0xF002;
+pub const KEY_PHONE_HOME: u16 = 0xF003;
+pub const KEY_PHONE_RECENTS: u16 = 0xF004;
+/// Sent in a second `RemoteInfo` by Android hosts: the viewer then types text instead of sending
+/// key positions and shows the phone buttons. Older viewers skip ids that are not 64 hex digits.
+pub const INFO_ANDROID: &str = "os=android";
 
 struct W(Vec<u8>);
 impl W {
